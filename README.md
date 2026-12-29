@@ -108,11 +108,17 @@ mouse-wheel protection. Each channel supports:
 - **Step response test**: configurable target list, tolerance, continuous hold
   interval and per-step timeout, with a results table and automatic CSV export.
 
-**Sweep waveform** shows the primary waveform loaded or captured in **Time**.
-While the view is open, it also follows newly completed scope captures from
-**Time** logging. Toggle the unfiltered waveform, the band-pass at the selected
+**Sweep waveform** uses the primary oscilloscope channel from **Time**. Start a
+single capture or repeated scope logging there. Readback continues when this
+view is hidden or Time plot updates are disabled. Toggle the unfiltered waveform,
+the band-pass at the selected
 TEC channel's sine frequency (±10%), and the 45–55 Hz band-pass independently.
-The view reports when a waveform is too short or sampled too slowly for a filter.
+Peak amplitudes come from sine fits to the filtered scope signal in its original
+units. The lower plot tracks peaks by capture number. Changing the TEC channel,
+frequency or scope source resets the trend. Loaded files provide a preview.
+Each capture must span at least one full period of the selected frequency.
+For example, 50 mHz needs at least 20 s, and the 50 Hz band needs more than
+110 samples/s. If only one band is measurable, the other shows a dash.
 
 **Ziegler-Nichols settings** is a separate, initially collapsed section for each
 channel. Defaults are P=2000 through P=200000, 30 seconds settling and 600 seconds

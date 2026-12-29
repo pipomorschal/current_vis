@@ -173,6 +173,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._selected_fft_frequency: float | None = None
         self.data: SignalData | None = None
+        self._sweep_time_source = None
         self.selected_data: SignalData | None = None
         self._text_import_worker = None
         self._current_time_unit_scale = 1.0
@@ -1551,6 +1552,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_save_loaded.setEnabled(True)
 
         show_sweep_waveform = self.tec207l_widget.sweep_waveform.isVisible()
+        self.tec207l_widget.sweep_waveform.set_capture(data)
         if not self._scope_capture_is_logging or self.check_scope_log_update_plots.isChecked():
             self.data = data
             self._sync_column_choices_from_data()
@@ -1559,8 +1561,6 @@ class MainWindow(QtWidgets.QMainWindow):
             if not (self._scope_capture_is_logging and show_sweep_waveform):
                 self.tabs.setCurrentWidget(self.time_plot)
                 self._update_sidebar_visibility()
-        elif show_sweep_waveform:
-            self.tec207l_widget.sweep_waveform.set_data(data)
         if self._scope_capture_is_logging:
             self._scope_logging_failures = 0
             self._scope_retry_delay = 0.0
@@ -1947,7 +1947,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def refresh_all_views(self):
         self._update_time_channels()
-        self.tec207l_widget.sweep_waveform.set_data(self.data)
+        if self.data is not self._sweep_time_source:
+            self._sweep_time_source = self.data
+            self.tec207l_widget.sweep_waveform.set_data(self.data)
         if self.data is None:
             self.btn_save_loaded.setEnabled(False)
             self.time_plot.clear()

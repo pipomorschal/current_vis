@@ -46,6 +46,8 @@ class SweepBandpassWorker(QtCore.QThread):
         self.data = data
         self.frequency_hz = frequency_hz
         self.traces = {}
+        self.peaks = {}
+        self.capture_number = None
         self.errors = {}
         self.cancelled = False
 
@@ -54,7 +56,8 @@ class SweepBandpassWorker(QtCore.QThread):
             if self.isInterruptionRequested():
                 break
             try:
-                self.traces[name] = Analysis.bandpass_filter(self.data, frequency)
+                t, y, self.peaks[name] = Analysis.bandpass_readback(self.data, frequency)
+                self.traces[name] = t, y
             except Exception as exc:
                 self.errors[name] = str(exc)
 
@@ -66,6 +69,10 @@ class SweepWaveformWidget(QtWidgets.QWidget):
         self._frequency_hz = 0.001
         self._worker: SweepBandpassWorker | None = None
         self._traces = {}
+        self._peaks = {}
+        self._history = deque(maxlen=10000)
+        self._capture_number = None
+        self._source = None
         self._errors = {}
         self._filter_ready = False
 
@@ -87,27 +94,60 @@ class SweepWaveformWidget(QtWidgets.QWidget):
         self._status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self._status.setWordWrap(True)
         layout.addWidget(self._status)
+        self.readout = QtWidgets.QLabel()
+        self.readout.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.readout.setWordWrap(True)
+        layout.addWidget(self.readout)
         self.plot = PlotPanel("Sweep waveform")
-        layout.addWidget(self.plot, 1)
+        self.trend = PlotPanel("Scope peak amplitudes")
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        splitter.addWidget(self.plot)
+        splitter.addWidget(self.trend)
+        layout.addWidget(splitter, 1)
+
+    def set_capture(self, data: SignalData):
+        source = tuple(data.metadata.get(key) for key in ("resource", "channel", "amplitude_unit"))
+        if source != self._source:
+            self.clear_history()
+            self._source = source
+        self._capture_number = (self._capture_number or 0) + 1
+        self.data = data
+        self._reset_filters()
+
+    def clear_history(self):
+        self._history.clear()
+        self._capture_number = None
+        if self._worker:
+            self._worker.capture_number = None
+        self.trend.clear()
+        self.trend.hide()
 
     def set_data(self, data: SignalData | None):
         if data is not self.data:
+            self.clear_history()
             self.data = data
             self._reset_filters()
 
-    def set_frequency(self, frequency_hz: float):
-        if frequency_hz != self._frequency_hz:
+    def set_frequency(self, frequency_hz: float, channel=1):
+        if frequency_hz != self._frequency_hz or channel != getattr(self, "_channel", 1):
+            self._channel = channel
             self._frequency_hz = frequency_hz
+            captured = self._capture_number is not None
+            self.clear_history()
+            if captured:
+                self._capture_number = 1
             self._reset_filters()
 
     def _reset_filters(self):
         self._traces.clear()
+        self._peaks.clear()
+        self.readout.clear()
         self._errors.clear()
         self._filter_ready = False
         self.refresh()
 
     def refresh(self, *_):
-        if not self.isVisible():
+        if not self.isVisible() and self._capture_number is None:
             return
         data = self.data
         if data is None or not data.n_samples:
@@ -119,6 +159,13 @@ class SweepWaveformWidget(QtWidgets.QWidget):
             self._status.setText("The sweep view needs a real waveform with matching time samples.")
             return
 
+        if not self._filter_ready and self._worker is None:
+            self._worker = SweepBandpassWorker(data, self._frequency_hz, self)
+            self._worker.capture_number = self._capture_number
+            self._worker.finished.connect(self._filters_finished)
+            self._worker.start()
+        if not self.isVisible():
+            return
         status = [str(data.source_name or "Time waveform")]
         traces = {}
         if self.checks["raw"].isChecked():
@@ -132,12 +179,26 @@ class SweepWaveformWidget(QtWidgets.QWidget):
                     status.append(f"{label} — {self._errors[name]}")
                 else:
                     status.append(f"Computing {label}…")
-        if not self._filter_ready and self._worker is None and any(self.checks[name].isChecked() for name in labels):
-            self._worker = SweepBandpassWorker(data, self._frequency_hz, self)
-            self._worker.finished.connect(self._filters_finished)
-            self._worker.start()
         self._status.setText("\n".join(status))
         unit = data.metadata.get("amplitude_unit")
+        def display(name):
+            return f"{self._peaks[name]:.6g} {unit or ''}".strip() if name in self._peaks else "—"
+        origin = f"Scope #{self._capture_number}" if self._capture_number else "Time preview"
+        self.readout.setText(f"{origin}    Peak at {self._frequency_hz:g} Hz: {display('ac')}    "
+                             f"Peak at 50 Hz: {display('line')}")
+        history = {}
+        if self._history:
+            x, ac, line = np.asarray(self._history).T
+            for name, y in (("ac", ac), ("line", line)):
+                if self.checks[name].isChecked() and np.isfinite(y).any():
+                    history[labels[name]] = (x, y)
+        self.trend.setVisible(bool(history))
+        if history:
+            self.trend.set_axis_labels(bottom="Scope capture", left=f"Peak ({unit})" if unit else "Peak")
+            self.trend.set_traces(history)
+            for curve in [self.trend._curve, *self.trend._additional_curves]:
+                curve.setSymbol("o")
+                curve.setSymbolSize(5)
         self.plot.set_axis_labels(bottom="Time", bottom_units="s", left=f"Signal ({unit})" if unit else "Signal")
         self.plot.set_traces(traces)
 
@@ -147,8 +208,13 @@ class SweepWaveformWidget(QtWidgets.QWidget):
         worker.deleteLater()
         if worker.cancelled:
             return
-        if worker.data is self.data and worker.frequency_hz == self._frequency_hz:
+        if worker.capture_number is not None:
+            self._history.append((worker.capture_number, worker.peaks.get("ac", np.nan),
+                                  worker.peaks.get("line", np.nan)))
+        if (worker.data is self.data and worker.frequency_hz == self._frequency_hz
+                and worker.capture_number == self._capture_number):
             self._traces = worker.traces
+            self._peaks = worker.peaks
             self._errors = worker.errors
             self._filter_ready = True
         self.refresh()
@@ -524,7 +590,8 @@ class Tec207LWidget(QtWidgets.QWidget):
                              f"with {SETPOINTS_PER_SINE_PERIOD} updates per cycle.")
 
     def _update_sweep_waveform_frequency(self, *_):
-        self.sweep_waveform.set_frequency(self._value(self.channel.currentIndex() + 1, "frequency_hz"))
+        channel = self.channel.currentIndex() + 1
+        self.sweep_waveform.set_frequency(self._value(channel, "frequency_hz"), channel)
 
     def _select_channel(self, index):
         # An expanded hidden channel must not force the active page to grow.

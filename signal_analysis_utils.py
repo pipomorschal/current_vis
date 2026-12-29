@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.signal import butter, decimate, sosfiltfilt
+from scipy.signal import butter, resample_poly, sosfiltfilt
 
 from signal_data_class import SignalData
+from recording_analysis import recording_amplitude
 
 
 class Analysis:
@@ -93,6 +94,11 @@ class Analysis:
     @staticmethod
     def bandpass_filter(data: SignalData, center_hz: float) -> tuple[np.ndarray, np.ndarray]:
         """Return time and amplitude for a zero-phase band-pass with ±10% cutoffs."""
+        return Analysis.bandpass_readback(data, center_hz)[:2]
+
+    @staticmethod
+    def bandpass_readback(data: SignalData, center_hz: float) -> tuple[np.ndarray, np.ndarray, float]:
+        """Return the filtered waveform and fitted peak amplitude at the band center."""
         time = data.time
         values = data.amplitude
         if time.ndim != 1 or values.shape != time.shape or time.size < 2 or np.iscomplexobj(values):
@@ -116,16 +122,31 @@ class Analysis:
 
         # Reduce excessive oversampling before designing a filter for a slow thermal frequency.
         while sample_rate > 256 * center_hz:
-            values = decimate(values, 8, zero_phase=True)
+            values = resample_poly(values, 1, 8, padtype="line")
             time = time[::8]
             sample_rate /= 8
         sos = butter(2, [low, high], btype="bandpass", fs=sample_rate, output="sos")
         # A narrow band needs time to settle on both passes, especially at thermal frequencies.
         padding = min(values.size - 1, int(np.ceil(sample_rate / (high - low))))
         try:
-            return time, sosfiltfilt(sos, values, padlen=padding)
+            filtered = sosfiltfilt(sos, values, padlen=padding)
         except ValueError as exc:
             raise ValueError("The waveform has too few samples for the band-pass.") from exc
+        if span * center_hz < 40:
+            # Short records may never reach steady state. Fit sine and cosine
+            # passed through the same filter so edge attenuation is included.
+            phase = 2 * np.pi * center_hz * (time - time[0])
+            basis = np.column_stack((np.sin(phase), np.cos(phase)))
+            basis = sosfiltfilt(sos, basis, axis=0, padlen=padding)
+            coefficients, _, rank, _ = np.linalg.lstsq(basis, filtered, rcond=None)
+            if rank < 2:
+                raise ValueError("Too few independent samples to measure peak amplitude.")
+            peak = float(np.hypot(*coefficients))
+        else:
+            trim = int(np.ceil(10 * sample_rate / center_hz))
+            interior = SignalData(time[trim:-trim], filtered[trim:-trim], sampling_rate=sample_rate)
+            peak = recording_amplitude(interior, frequency_hz=center_hz)
+        return time, filtered, peak
 
     @staticmethod
     def window(name: str, n: int) -> np.ndarray:
