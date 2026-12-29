@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from locale import getpreferredencoding
 
 import numpy as np
 from PySide6 import QtCore, QtWidgets
@@ -16,10 +17,68 @@ def _nan_safe(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return x[mask], y[mask]
 
 
+def csv_curve_name(label: str) -> str:
+    # PyQtGraph opens the CSV using the system encoding.
+    encoding = getpreferredencoding(False)
+    return label.encode(encoding, errors="backslashreplace").decode(encoding)
+
+
+class OverlayPlotItem(pg.PlotItem):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._curve_views: dict[pg.PlotDataItem, pg.ViewBox] = {}
+
+    def add_overlay_view(self) -> pg.ViewBox:
+        view = pg.ViewBox()
+        # The export dialog selects the parent PlotItem when opened from a ViewBox.
+        view.setParentItem(self)
+        main = self.getViewBox()
+        view.stackBefore(main)
+        view.setXLink(main)
+        return view
+
+    def sync_overlay_view(self, view: pg.ViewBox):
+        main = self.getViewBox()
+        view.setGeometry(self.mapRectFromScene(main.sceneBoundingRect()))
+        view.linkedViewChanged(main, view.XAxis)
+
+    def add_overlay_curve(self, curve: pg.PlotDataItem, view: pg.ViewBox):
+        view.addItem(curve)
+        # PyQtGraph's CSV exporter reads PlotItem.items. The curve still uses its own ViewBox for scaling.
+        self.items.append(curve)
+        self._curve_views[curve] = view
+
+    def removeItem(self, item):
+        view = self._curve_views.pop(item, None)
+        if view is None:
+            super().removeItem(item)
+            return
+        self.items.remove(item)
+        view.removeItem(item)
+        if self.legend is not None:
+            self.legend.removeItem(item)
+
+
 @dataclass
 class PlotDataStore:
     x: np.ndarray
     y: np.ndarray
+    label: str | None = None
+
+
+class AdaptivePlotDataItem(pg.PlotDataItem):
+    full_data: PlotDataStore | None = None
+
+    def name(self) -> str | None:
+        if self.full_data is not None and self.full_data.label is not None:
+            return csv_curve_name(self.full_data.label)
+        return super().name()
+
+    def getOriginalDataset(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        # CSV export uses the samples from before the plot's zoom and display reduction.
+        if self.full_data is None or self.full_data.x.size == 0:
+            return None, None
+        return self.full_data.x, self.full_data.y
 
 
 class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
@@ -29,7 +88,7 @@ class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
         super().__init__(parent)
 
         layout = QtWidgets.QVBoxLayout(self)
-        self.plot = pg.PlotWidget(title=title)
+        self.plot = pg.PlotWidget(plotItem=OverlayPlotItem(title=title))
         self.plot.setBackground("w")
         self.plot.showGrid(x=True, y=True, alpha=0.3)
         self.plot.getAxis("left").setPen(pg.mkPen("k"))
@@ -42,8 +101,9 @@ class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
         self._full_data: PlotDataStore | None = None
         self._full_data_right: PlotDataStore | None = None
         self._pen = pg.mkPen("b", width=1.2)
-        self._curve = self.plot.plot([], [], pen=self._pen)
-        self._additional_curves: list[pg.PlotDataItem] = []
+        self._curve = AdaptivePlotDataItem(pen=self._pen)
+        self.plot.addItem(self._curve)
+        self._additional_curves: list[AdaptivePlotDataItem] = []
         self._additional_data: list[PlotDataStore] = []
         self._metric_views: list[pg.ViewBox] = []
         self._metric_axes: list[pg.AxisItem] = []
@@ -52,7 +112,7 @@ class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
         self._first_draw_done = False
 
         self._right_view: pg.ViewBox | None = None
-        self._right_curve: pg.PlotDataItem | None = None
+        self._right_curve: AdaptivePlotDataItem | None = None
         self._right_axis_active = False
 
         self.min_visible_points = 1000
@@ -70,23 +130,21 @@ class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
     def _ensure_right_axis(self):
         if self._right_view is not None:
             return
-        self._right_view = pg.ViewBox()
-        self.plot.scene().addItem(self._right_view)
+        self._right_view = self.plot.plotItem.add_overlay_view()
         self.plot.getAxis("right").linkToView(self._right_view)
-        self._right_view.setXLink(self.plot.getViewBox())
-        self._right_curve = pg.PlotDataItem([], [], pen=pg.mkPen("g", width=1.2))
-        self._right_view.addItem(self._right_curve)
+        self._right_curve = AdaptivePlotDataItem(pen=pg.mkPen("g", width=1.2))
+        self.plot.plotItem.add_overlay_curve(self._right_curve, self._right_view)
         self._sync_right_view_geometry()
 
     def _sync_right_view_geometry(self):
-        if self._right_view is None:
-            return
-        self._right_view.setGeometry(self.plot.getViewBox().sceneBoundingRect())
-        self._right_view.linkedViewChanged(self.plot.getViewBox(), self._right_view.XAxis)
+        if self._right_view is not None:
+            self.plot.plotItem.sync_overlay_view(self._right_view)
 
     def _disable_right_axis(self):
         if self._right_view is not None:
-            self._right_view.removeItem(self._right_curve)
+            self.plot.removeItem(self._right_curve)
+            self.plot.getAxis("right").unlinkFromView()
+            self._right_view.setXLink(None)
             self.plot.scene().removeItem(self._right_view)
         self._right_view = None
         self._right_curve = None
@@ -98,9 +156,8 @@ class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
     def clear(self):
         self._clear_additional_curves()
         self._full_data = None
+        self._curve.full_data = None
         self._curve.setData([], [])
-        for curve in self._additional_curves:
-            curve.setData([], [])
         self._disable_right_axis()
         self._first_draw_done = False
 
@@ -126,11 +183,8 @@ class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
         self.redraw(auto_range=auto_range, initial=True)
 
     def _clear_additional_curves(self):
-        for index, curve in enumerate(self._additional_curves):
-            if self._metric_views:
-                self._metric_views[index].removeItem(curve)
-            else:
-                self.plot.removeItem(curve)
+        for curve in self._additional_curves:
+            self.plot.removeItem(curve)
         for axis, view in zip(self._metric_axes, self._metric_views):
             axis.unlinkFromView()
             self.plot.plotItem.layout.removeItem(axis)
@@ -152,10 +206,8 @@ class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
         self.set_traces({label: (x, y) for label, y in data_dict.items()}, auto_range=auto_range)
 
     def _sync_metric_views(self):
-        main = self.plot.getViewBox()
         for view in self._metric_views:
-            view.setGeometry(main.sceneBoundingRect())
-            view.linkedViewChanged(main, view.XAxis)
+            self.plot.plotItem.sync_overlay_view(view)
 
     def set_traces(self, traces: dict[str, tuple[np.ndarray, np.ndarray]], auto_range: bool = True,
                    *, axis_labels: dict[str, str] | None = None):
@@ -176,7 +228,7 @@ class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
             finite_time = np.isfinite(x)
             x, y = x[finite_time], y[finite_time]
             y = np.where(np.isfinite(y), y, np.nan)
-            data = PlotDataStore(x, y)
+            data = PlotDataStore(x, y, label)
             color_index = int(label[2:]) - 1 if label in {"CH1", "CH2", "CH3", "CH4"} else index
             pen = pg.mkPen(colors[color_index % len(colors)], width=1.2)
             if index == 0:
@@ -190,20 +242,18 @@ class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
                     self.plot.getAxis("left").setTextPen(pen)
                     self.plot.getAxis("left").setLabel(self._left_label, color=pen.color().name())
             else:
+                curve = AdaptivePlotDataItem(pen=pen)
                 if axis_labels is None:
-                    curve = self.plot.plot([], [], pen=pen)
+                    self.plot.addItem(curve)
                 else:
-                    view = pg.ViewBox()
-                    self.plot.scene().addItem(view)
-                    view.setXLink(self.plot.getViewBox())
+                    view = self.plot.plotItem.add_overlay_view()
                     axis = pg.AxisItem("right")
                     self.plot.plotItem.layout.addItem(axis, 2, 2 + index)
                     axis.linkToView(view)
                     axis.setPen(pen)
                     axis.setTextPen(pen)
                     axis.setLabel(axis_labels[label], color=pen.color().name())
-                    curve = pg.PlotDataItem([], [], pen=pen)
-                    view.addItem(curve)
+                    self.plot.plotItem.add_overlay_curve(curve, view)
                     self._metric_views.append(view)
                     self._metric_axes.append(axis)
                 self._additional_curves.append(curve)
@@ -245,8 +295,8 @@ class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
         x_left, y_left = _nan_safe(x, left_y)
         x_right, y_right = _nan_safe(x, right_y)
 
-        self._full_data = PlotDataStore(x=x_left, y=y_left)
-        self._full_data_right = PlotDataStore(x=x_right, y=y_right)
+        self._full_data = PlotDataStore(x_left, y_left, self._left_label or None)
+        self._full_data_right = PlotDataStore(x_right, y_right, right_label or None)
         self.redraw(auto_range=auto_range, initial=True)
 
     def _visible_window(self) -> tuple[float, float] | None:
@@ -307,6 +357,7 @@ class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
         return np.asarray(xs), np.asarray(ys)
 
     def redraw(self, auto_range: bool = False, initial: bool = False):
+        self._curve.full_data = self._full_data
         if self._full_data is None:
             self._curve.setData([], [])
             return
@@ -339,6 +390,7 @@ class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
                 right = int(np.searchsorted(extra_x, window[1], side="right"))
                 extra_x, extra_y = extra_x[left:right], extra_y[left:right]
             extra_x, extra_y = self._adaptive_reduce(extra_x, extra_y, self._target_points())
+            curve.full_data = data
             curve.setData(extra_x, extra_y, connect="finite")
 
         self.plot.setLabel("bottom", self._bottom_label, units=self._bottom_units if self._bottom_units else None)
@@ -358,6 +410,7 @@ class ZoomAdaptivePlotPanel(QtWidgets.QWidget):
                     xr = xr[left_r:right_r]
                     yr = yr[left_r:right_r]
             xr, yr = self._adaptive_reduce(xr, yr, self._target_points())
+            self._right_curve.full_data = self._full_data_right
             self._right_curve.setData(xr, yr)
             self._sync_right_view_geometry()
 

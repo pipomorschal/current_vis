@@ -946,6 +946,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sweep_widget.frequency_selected.connect(self._on_sweep_frequency_selected)
         self.sweep_widget.status_message.connect(self.statusBar().showMessage)
         self.sweep_widget.hardware_busy_changed.connect(self._on_sweep_hardware_busy_changed)
+        self.recording_widget.open_in_time_requested.connect(self._open_recording_in_time)
         self.rf_capture_widget.hardware_busy_changed.connect(self._on_pid_hardware_busy_changed)
         self.rf_capture_widget.use_time_inputs.connect(self._copy_rf_time_inputs)
         self.tec_pid_widget.hardware_busy_changed.connect(self._on_pid_hardware_busy_changed)
@@ -1549,13 +1550,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_scope_save.setEnabled(True)
         self.btn_save_loaded.setEnabled(True)
 
+        show_sweep_waveform = self.tec207l_widget.sweep_waveform.isVisible()
         if not self._scope_capture_is_logging or self.check_scope_log_update_plots.isChecked():
             self.data = data
             self._sync_column_choices_from_data()
             self._range_initialized = False
             self.refresh_all_views()
-            self.tabs.setCurrentWidget(self.time_plot)
-            self._update_sidebar_visibility()
+            if not (self._scope_capture_is_logging and show_sweep_waveform):
+                self.tabs.setCurrentWidget(self.time_plot)
+                self._update_sidebar_visibility()
+        elif show_sweep_waveform:
+            self.tec207l_widget.sweep_waveform.set_data(data)
         if self._scope_capture_is_logging:
             self._scope_logging_failures = 0
             self._scope_retry_delay = 0.0
@@ -1719,6 +1724,14 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             QtWidgets.QMessageBox.critical(self, "Save Error", str(exc))
 
+    @QtCore.Slot(str)
+    def _open_recording_in_time(self, file_path: str):
+        if self._text_import_worker is not None:
+            self.statusBar().showMessage("A file import is already in progress.", 5000)
+            return
+        self.tabs.setCurrentWidget(self.time_plot)
+        self._start_text_import(file_path)
+
     def load_selected_file(self):
         if self._text_import_worker is not None:
             return
@@ -1775,6 +1788,9 @@ class MainWindow(QtWidgets.QMainWindow):
                     mapping = dict(time_column=dialog.selected_time_column, amplitude_column=dialog.selected_amplitude_column,
                                    additional_columns=dialog.selected_additional_columns)
                 self._start_text_import(worker.path, mapping)
+            else:
+                self.statusBar().showMessage("File import cancelled.", 5000)
+            dialog.deleteLater()
             return
         self.data = worker.result
         self.path_edit.setText(worker.path)
@@ -1931,6 +1947,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def refresh_all_views(self):
         self._update_time_channels()
+        self.tec207l_widget.sweep_waveform.set_data(self.data)
         if self.data is None:
             self.btn_save_loaded.setEnabled(False)
             self.time_plot.clear()
@@ -2455,7 +2472,7 @@ class MainWindow(QtWidgets.QMainWindow):
             event.ignore()
             return
         if not self.tec207l_widget.shutdown():
-            self.statusBar().showMessage("TEC207L programs / serial communication are stopping. Close again after they have stopped.")
+            self.statusBar().showMessage("TEC207L tasks are stopping. Close again when they have finished.")
             event.ignore()
             return
         if not self.recording_widget.shutdown():

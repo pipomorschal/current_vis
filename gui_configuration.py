@@ -90,13 +90,25 @@ def load_configuration(window, path):
             or not isinstance(payload.get("settings"), dict)):
         raise ValueError("Not a supported Signal Visualization configuration (version 1 required)")
     controls = controls_for(window)
+    settings = payload["settings"].copy()
+    tec207l = window.tec207l_widget
+    tec207l_frequencies = {tec207l.fields[f"CH{channel}.frequency_hz"] for channel in (1, 2)}
+    tec207l_intervals = {tec207l.fields[f"CH{channel}.update_s"] for channel in (1, 2)}
+    # Older profiles used the ordinary temperature range for the sine's DC offsets.
+    for channel in (1, 2):
+        prefix = f"tec207l.fields.CH{channel}."
+        for name in tec207l.SWEEP_FIELDS:
+            if prefix + name in settings:
+                settings.setdefault(prefix + "offset_" + name, settings[prefix + name])
     changes = []
+    frequency_changes = []
+    interval_changes = []
     sine = window.tec_sine_widget
-    frequency_unit = payload["settings"].get("tec_sine.frequency_unit", sine.frequency_unit.currentText())
+    frequency_unit = settings.get("tec_sine.frequency_unit", sine.frequency_unit.currentText())
     if frequency_unit not in sine.FREQUENCY_UNITS:
         raise ValueError("Invalid TEC sine frequency unit")
     # Validate the entire document before changing any controls.
-    for key, value in payload["settings"].items():
+    for key, value in settings.items():
         control = controls.get(key)
         if control is None:
             continue  # Settings from a newer GUI may be absent in this version.
@@ -108,15 +120,23 @@ def load_configuration(window, path):
                          or (not value and control.count() == 0))
         elif isinstance(control, (QtWidgets.QSpinBox, QtWidgets.QDoubleSpinBox)):
             minimum = 1e-9 / sine.FREQUENCY_UNITS[frequency_unit] if control is sine.frequency else control.minimum()
+            if control in tec207l_intervals:
+                minimum = tec207l.MIN_SINE_INTERVAL
+            maximum = tec207l.MAX_SINE_FREQUENCY if control in tec207l_frequencies else control.maximum()
             valid = (type(value) in (int, float) and math.isfinite(value)
-                     and minimum <= value <= control.maximum())
+                     and minimum <= value <= maximum)
             if isinstance(control, QtWidgets.QSpinBox):
                 valid = valid and int(value) == value
         else:
             valid = type(value) is bool
         if not valid:
             raise ValueError(f"Invalid configuration value for {key}: {value!r}")
-        changes.append((control, value))
+        if control in tec207l_frequencies:
+            frequency_changes.append((control, value))
+        elif control in tec207l_intervals:
+            interval_changes.append((control, value))
+        else:
+            changes.append((control, value))
     blockers = [QtCore.QSignalBlocker(control) for control in controls.values()]
     try:
         sine.frequency.setMinimum(1e-9 / sine.FREQUENCY_UNITS[frequency_unit])
@@ -134,6 +154,15 @@ def load_configuration(window, path):
                 control.setValue(value)
             else:
                 control.setChecked(value)
+        # Restore the timings first so a saved frequency is checked against its own cadence.
+        if tec207l.baudrate.isEnabled():
+            tec207l.update_link_limits()
+        for control, value in interval_changes:
+            control.setValue(value)
+        for channel in (1, 2):
+            tec207l.update_sine_frequency_limit(channel)
+        for control, value in frequency_changes:
+            control.setValue(value)
         # Prefix-conversion slots were suppressed; synchronize their caches
         # without converting the already restored display values a second time.
         for owner in (window, window.sweep_widget):
@@ -144,9 +173,9 @@ def load_configuration(window, path):
         sine.frequency.setMinimum(1e-9 / sine._frequency_factor)
         # Older configurations already contain Start/End but no auto-range flag.
         # Preserve a nonempty saved range instead of replacing it on first capture.
-        if ("time.check_time_auto_range" not in payload["settings"]
-                and any(key in payload["settings"] for key in ("time.spin_start", "time.spin_end"))):
+        if ("time.check_time_auto_range" not in settings
+                and any(key in settings for key in ("time.spin_start", "time.spin_end"))):
             window.check_time_auto_range.setChecked(window.spin_start.value() == window.spin_end.value())
     finally:
         blockers.clear()
-    return len(changes)
+    return len(changes) + len(frequency_changes)

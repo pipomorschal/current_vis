@@ -1,25 +1,42 @@
 """Wall-clock temperature sine setpoints for a slow TEC."""
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 import math
+from typing import ClassVar
+
 from tec_temperature_sweep import TecTemperatureSweep
+
+
+SETPOINTS_PER_SINE_PERIOD = 20
+
+
+def sine_frequency_limit(interval_seconds: float) -> float:
+    return 1 / (SETPOINTS_PER_SINE_PERIOD * interval_seconds)
 
 
 @dataclass(frozen=True)
 class TecSineSettings:
+    MIN_UPDATE_SECONDS: ClassVar[float] = 1.0
+
     center: float = 25.0
     amplitude: float = 1.0
     frequency_hz: float = 0.001
     interval_seconds: float = 5.0
+    setpoint_interval_seconds: InitVar[float | None] = None
 
-    def __post_init__(self):
+    def __post_init__(self, setpoint_interval_seconds: float | None):
         if not all(math.isfinite(v) for v in (self.center, self.amplitude, self.frequency_hz, self.interval_seconds)):
             raise ValueError("Sine settings must be finite")
-        if self.amplitude < 0 or self.frequency_hz <= 0 or self.interval_seconds < 1:
-            raise ValueError("Amplitude must be non-negative; frequency must be positive; update interval must be at least 1 s")
+        if self.amplitude < 0 or self.frequency_hz <= 0 or self.interval_seconds < self.MIN_UPDATE_SECONDS:
+            raise ValueError("Use a non-negative amplitude, a positive frequency, and "
+                             f"an update interval of at least {self.MIN_UPDATE_SECONDS:g} s")
         if self.minimum < -273.15:
             raise ValueError("The temperature sine must stay above absolute zero")
-        if self.amplitude and self.frequency_hz * self.interval_seconds > 1 / 20 + 1e-12:
-            raise ValueError("Choose a lower frequency or shorter update interval for at least 20 setpoints per period")
+        interval = self.interval_seconds if setpoint_interval_seconds is None else setpoint_interval_seconds
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError("Setpoint interval must be finite and positive")
+        if self.amplitude and self.frequency_hz * interval > 1 / SETPOINTS_PER_SINE_PERIOD + 1e-12:
+            raise ValueError("Choose a lower frequency or shorter setpoint interval "
+                             f"for at least {SETPOINTS_PER_SINE_PERIOD} setpoints per period")
 
     @property
     def minimum(self):

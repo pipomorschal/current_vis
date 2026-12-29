@@ -87,6 +87,17 @@ class Tec207L:
                 finally:
                     self._ser = None
 
+    def set_connection_baudrate(self, baudrate: int) -> None:
+        """Change the PC serial port speed while keeping the open connection."""
+        with self._lock:
+            if not self.is_connected:
+                raise TecError("not connected")
+            try:
+                self._ser.baudrate = baudrate
+            except (serial.SerialException, ValueError) as exc:
+                raise TecError(f"cannot set {self.port} to {baudrate} baud: {exc}") from exc
+            self.baudrate = baudrate
+
     # ------------------------------------------------------------------ #
     # low-level transaction
     # ------------------------------------------------------------------ #

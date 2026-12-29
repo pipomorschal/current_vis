@@ -12,10 +12,16 @@ import pyqtgraph as pg
 from serial.tools import list_ports
 
 from plot_panel_widget import PlotPanel
+from signal_analysis_utils import Analysis
+from signal_data_class import SignalData
+from tec_sine import SETPOINTS_PER_SINE_PERIOD, sine_frequency_limit
+from tec207l_settings_widget import Tec207LSettingsWidget
 from ui_controls import CollapsibleSection
+from tec207l.configuration import BAUD_RATES
 from tec207l.device import OUTPUT_MODES, SENSOR_MODELS
 from tec207l.autopid import AutopidSettings
-from tec207l_control import Tec207LConnection, Tec207LJob, make_program, write_history
+from tec207l_control import (Tec207LConnection, Tec207LJob, Tec207LSineSettings,
+                             make_program, minimum_sine_interval, sine_setpoint_interval, write_history)
 
 
 class HistoryExport(QtCore.QThread):
@@ -34,7 +40,136 @@ class HistoryExport(QtCore.QThread):
             self.failed.emit(str(exc))
 
 
+class SweepBandpassWorker(QtCore.QThread):
+    def __init__(self, data: SignalData, frequency_hz: float, parent=None):
+        super().__init__(parent)
+        self.data = data
+        self.frequency_hz = frequency_hz
+        self.traces = {}
+        self.errors = {}
+        self.cancelled = False
+
+    def run(self):
+        for name, frequency in (("ac", self.frequency_hz), ("line", 50.0)):
+            if self.isInterruptionRequested():
+                break
+            try:
+                self.traces[name] = Analysis.bandpass_filter(self.data, frequency)
+            except Exception as exc:
+                self.errors[name] = str(exc)
+
+
+class SweepWaveformWidget(QtWidgets.QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.data: SignalData | None = None
+        self._frequency_hz = 0.001
+        self._worker: SweepBandpassWorker | None = None
+        self._traces = {}
+        self._errors = {}
+        self._filter_ready = False
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        options = QtWidgets.QHBoxLayout()
+        self.checks = {"raw": QtWidgets.QCheckBox("Unfiltered"),
+                       "ac": QtWidgets.QCheckBox("AC frequency band-pass"),
+                       "line": QtWidgets.QCheckBox("50 Hz band-pass")}
+        self.checks["ac"].setToolTip("Band-pass at the selected TEC channel's sine frequency with ±10% cutoffs.")
+        self.checks["line"].setToolTip("Band-pass from 45 to 55 Hz.")
+        for check in self.checks.values():
+            check.setChecked(True)
+            check.toggled.connect(self.refresh)
+            options.addWidget(check)
+        options.addStretch()
+        layout.addLayout(options)
+        self._status = QtWidgets.QLabel()
+        self._status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self._status.setWordWrap(True)
+        layout.addWidget(self._status)
+        self.plot = PlotPanel("Sweep waveform")
+        layout.addWidget(self.plot, 1)
+
+    def set_data(self, data: SignalData | None):
+        if data is not self.data:
+            self.data = data
+            self._reset_filters()
+
+    def set_frequency(self, frequency_hz: float):
+        if frequency_hz != self._frequency_hz:
+            self._frequency_hz = frequency_hz
+            self._reset_filters()
+
+    def _reset_filters(self):
+        self._traces.clear()
+        self._errors.clear()
+        self._filter_ready = False
+        self.refresh()
+
+    def refresh(self, *_):
+        if not self.isVisible():
+            return
+        data = self.data
+        if data is None or not data.n_samples:
+            self.plot.clear()
+            self._status.setText("Load or capture a waveform in the Time tab.")
+            return
+        if data.time.ndim != 1 or data.time.shape != data.amplitude.shape or np.iscomplexobj(data.amplitude):
+            self.plot.clear()
+            self._status.setText("The sweep view needs a real waveform with matching time samples.")
+            return
+
+        status = [str(data.source_name or "Time waveform")]
+        traces = {}
+        if self.checks["raw"].isChecked():
+            traces["Unfiltered"] = (data.time, data.amplitude)
+        labels = {"ac": f"AC band-pass ({self._frequency_hz:g} Hz)", "line": "50 Hz band-pass"}
+        for name, label in labels.items():
+            if self.checks[name].isChecked():
+                if name in self._traces:
+                    traces[label] = self._traces[name]
+                elif name in self._errors:
+                    status.append(f"{label} — {self._errors[name]}")
+                else:
+                    status.append(f"Computing {label}…")
+        if not self._filter_ready and self._worker is None and any(self.checks[name].isChecked() for name in labels):
+            self._worker = SweepBandpassWorker(data, self._frequency_hz, self)
+            self._worker.finished.connect(self._filters_finished)
+            self._worker.start()
+        self._status.setText("\n".join(status))
+        unit = data.metadata.get("amplitude_unit")
+        self.plot.set_axis_labels(bottom="Time", bottom_units="s", left=f"Signal ({unit})" if unit else "Signal")
+        self.plot.set_traces(traces)
+
+    @QtCore.Slot()
+    def _filters_finished(self):
+        worker, self._worker = self._worker, None
+        worker.deleteLater()
+        if worker.cancelled:
+            return
+        if worker.data is self.data and worker.frequency_hz == self._frequency_hz:
+            self._traces = worker.traces
+            self._errors = worker.errors
+            self._filter_ready = True
+        self.refresh()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh()
+
+    def shutdown(self):
+        if self._worker is None:
+            return True
+        self._worker.cancelled = True
+        self._worker.requestInterruption()
+        return False
+
+
 class Tec207LWidget(QtWidgets.QWidget):
+    SWEEP_FIELDS = ("minimum", "maximum", "increment", "dwell_s", "repeats")
+    MIN_SINE_INTERVAL = Tec207LSineSettings.MIN_UPDATE_SECONDS
+    MAX_SINE_FREQUENCY = sine_frequency_limit(MIN_SINE_INTERVAL)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._connection = None
@@ -42,6 +177,7 @@ class Tec207LWidget(QtWidgets.QWidget):
         self._disconnect_requested = False
         self._jobs = {}
         self._pending = set()
+        self._device_request = None
         self._all_off_pending = False
         self._history = {ch: deque(maxlen=10000) for ch in (1, 2)}
         self._started_at = None
@@ -51,7 +187,10 @@ class Tec207LWidget(QtWidgets.QWidget):
         self.fields = {}
         self._channel_editors = {ch: [] for ch in (1, 2)}
         self._sections = []
+        self._sine_forms = {}
         self._build_ui()
+        self.baudrate.currentTextChanged.connect(self.update_link_limits)
+        self.update_link_limits()
         self._refresh_ports()
         self._update_controls()
 
@@ -97,6 +236,13 @@ class Tec207LWidget(QtWidgets.QWidget):
             form.addRow(row)
         return button
 
+    def _add_sweep_fields(self, form, ch, prefix=""):
+        for name, label, value, low, high, suffix in (
+                ("minimum", "Minimum", 20, -40, 100, " °C"), ("maximum", "Maximum", 30, -40, 100, " °C"),
+                ("increment", "Increment", 1, .001, 140, " °C"), ("dwell_s", "Time per step", 60, .1, 604800, " s")):
+            form.addRow(label, self._number(ch, prefix + name, value, low, high, 3, suffix))
+        form.addRow("Repeats (N)", self._integer(ch, prefix + "repeats", 1, 1, 100000))
+
     def _build_ui(self):
         sidebar = QtWidgets.QWidget()
         side = QtWidgets.QVBoxLayout(sidebar)
@@ -106,8 +252,9 @@ class Tec207LWidget(QtWidgets.QWidget):
         self.port.setEditable(True)
         self.port.lineEdit().setPlaceholderText("COM port / USB-TTL adapter")
         self.baudrate = QtWidgets.QComboBox()
-        self.baudrate.addItems(["9600", "19200", "38400", "57600", "115200"])
+        self.baudrate.addItems([str(rate) for rate in sorted(BAUD_RATES.values())])
         self.baudrate.setCurrentText("38400")
+        self.baudrate.setToolTip("PC serial connection speed. UART (TTL) defaults to 38400 and RS-485 to 9600.")
         self.poll_seconds = QtWidgets.QDoubleSpinBox()
         self.poll_seconds.setRange(.1, 60)
         self.poll_seconds.setValue(.3)
@@ -121,7 +268,7 @@ class Tec207LWidget(QtWidgets.QWidget):
         self._refresh.setText("Refresh")
         port_row.addWidget(self._refresh)
         connect_form.addRow("Port", port_row)
-        connect_form.addRow("Baud", self.baudrate)
+        connect_form.addRow("PC baud", self.baudrate)
         connect_form.addRow(self._connect_button)
         side.addWidget(connection)
         advanced = self._form(side, "Connection timing")
@@ -191,7 +338,9 @@ class Tec207LWidget(QtWidgets.QWidget):
             layout.addWidget(self._limit_readouts[ch])
             readouts.addWidget(group)
         main.addLayout(readouts)
-        toolbar = QtWidgets.QHBoxLayout()
+        temperature_controls = QtWidgets.QWidget()
+        toolbar = QtWidgets.QHBoxLayout(temperature_controls)
+        toolbar.setContentsMargins(0, 0, 0, 0)
         self.combine_plot = QtWidgets.QCheckBox("Show both channels")
         self.combine_plot.setChecked(True)
         self.combine_plot.toggled.connect(self._redraw)
@@ -208,16 +357,31 @@ class Tec207LWidget(QtWidgets.QWidget):
         clear.clicked.connect(self._clear_plot)
         for control in (self.combine_plot, self.follow_plot, self.history_seconds, self._export_button, clear):
             toolbar.addWidget(control)
-        main.addLayout(toolbar)
+        main.addWidget(temperature_controls)
         self._views = QtWidgets.QTabWidget()
         self.plot = PlotPanel("TEC207L temperatures")
         self.plot.set_axis_labels(bottom="Elapsed time", bottom_units="s", left="Temperature (°C)")
         self._views.addTab(self.plot, "Live temperatures")
+        self.sweep_waveform = SweepWaveformWidget()
+        self.waveform_traces = self.sweep_waveform.checks
+        self._views.addTab(self.sweep_waveform, "Sweep waveform")
+        for ch in (1, 2):
+            self.fields[f"CH{ch}.frequency_hz"].valueChanged.connect(self._update_sweep_waveform_frequency)
+        self.channel.currentIndexChanged.connect(self._update_sweep_waveform_frequency)
         self._results = QtWidgets.QTableWidget(0, 6)
         self._results.setHorizontalHeaderLabels(["Channel", "Target (°C)", "Settled", "Settle time (s)", "In band (s)", "Final (°C)"])
         self._results.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
         self._results.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self._views.addTab(self._results, "Step response results")
+        self.device_settings = Tec207LSettingsWidget()
+        self.device_settings.read_requested.connect(lambda: self._submit_device_command(0, "read_device_settings"))
+        self.device_settings.write_requested.connect(self._write_device_setting)
+        self.device_settings.diagnostics_requested.connect(
+            lambda: self._submit_device_command(0, "read_device_diagnostics", (self.channel.currentIndex() + 1,)))
+        self.channel.currentIndexChanged.connect(lambda index: self.device_settings.set_diagnostic_channel(index + 1))
+        self._views.addTab(self.device_settings, "Device settings")
+        self._views.currentChanged.connect(lambda: temperature_controls.setVisible(
+            self._views.currentWidget() not in (self.sweep_waveform, self.device_settings)))
         self._communication = QtWidgets.QPlainTextEdit()
         self._communication.setReadOnly(True)
         self._communication.setMaximumBlockCount(1000)
@@ -285,21 +449,27 @@ class Tec207LWidget(QtWidgets.QWidget):
         self._action(form, ch, "Apply sensor settings", lambda: self._apply(ch, "sensor"))
         self._action(form, ch, "Read sensor settings", lambda: self._submit(ch, "read_sensor"))
         form = self._form(layout, "Temperature range sweep")
-        for name, label, value, low, high, suffix in (
-                ("minimum", "Minimum", 20, -40, 100, " °C"), ("maximum", "Maximum", 30, -40, 100, " °C"),
-                ("increment", "Increment", 1, .001, 140, " °C"), ("dwell_s", "Time per step", 60, .1, 604800, " s")):
-            form.addRow(label, self._number(ch, name, value, low, high, 3, suffix))
-        form.addRow("Repeats (N)", self._integer(ch, "repeats", 1, 1, 100000))
+        self._add_sweep_fields(form, ch)
         self._action(form, ch, "Start temperature sweep", lambda: self._start_job(ch, "range"))
         form = self._form(layout, "Sine / DC offset sweep")
+        sweep = self._field(ch, "offset_sweep", QtWidgets.QCheckBox("Sweep DC offset"))
+        sweep.setToolTip("Step the center temperature through the DC offset range while the sine runs.")
+        form.addRow(sweep)
         form.addRow("Center", self._number(ch, "center", 25, -40, 100, 5, " °C"))
         form.addRow("AC amplitude", self._number(ch, "amplitude", 1, 0, 70, 5, " °C"))
-        form.addRow("Frequency", self._number(ch, "frequency_hz", .001, 1e-9, .05, 9, " Hz"))
-        form.addRow("Update interval", self._number(ch, "update_s", 5, 1, 86400, 3, " s"))
+        form.addRow("Frequency", self._number(ch, "frequency_hz", .001, 1e-9, self.MAX_SINE_FREQUENCY, 9, " Hz"))
+        form.addRow("Update interval",
+                    self._number(ch, "update_s", 5, Tec207LSineSettings.MIN_UPDATE_SECONDS, 86400, 3, " s"))
+        self.fields[f"CH{ch}.update_s"].setSingleStep(.001)
         form.addRow("Sine cycles", self._integer(ch, "cycles", 1, 1, 100000))
-        sweep = self._field(ch, "offset_sweep", QtWidgets.QCheckBox("Sweep DC offset"))
-        sweep.setToolTip("Uses minimum, maximum, increment, dwell and repeats from Temperature range sweep.")
-        form.addRow(sweep)
+        self._add_sweep_fields(form, ch, "offset_")
+        self._sine_forms[ch] = form
+        sweep.toggled.connect(lambda: self._update_sine_fields(ch))
+        for name in ("amplitude", "update_s", "offset_dwell_s"):
+            control = self.fields[f"CH{ch}.{name}"]
+            control.setKeyboardTracking(False)
+            control.valueChanged.connect(lambda: self.update_sine_frequency_limit(ch))
+        self._update_sine_fields(ch)
         self._action(form, ch, "Start sine program", lambda: self._start_job(ch, "sine_sweep" if sweep.isChecked() else "sine"))
         form = self._form(layout, "Step response test")
         form.addRow("Targets (°C)", self._field(ch, "targets", QtWidgets.QLineEdit("20,22,24,26,28,30")))
@@ -312,6 +482,49 @@ class Tec207LWidget(QtWidgets.QWidget):
         layout.addWidget(auto)
         layout.addStretch(1)
         return panel
+
+    def _update_sine_fields(self, ch):
+        form = self._sine_forms[ch]
+        sweep = self._value(ch, "offset_sweep")
+        for name in ("center", "cycles"):
+            form.setRowVisible(self.fields[f"CH{ch}.{name}"], not sweep)
+        for name in self.SWEEP_FIELDS:
+            form.setRowVisible(self.fields[f"CH{ch}.offset_{name}"], sweep)
+        self.update_sine_frequency_limit(ch)
+
+    def update_link_limits(self, *_):
+        baud = self._connection.baudrate if self._connection else int(self.baudrate.currentText())
+        self._set_link_timing(baud, 0.)
+
+    def _set_link_timing(self, baud, seconds):
+        minimum = minimum_sine_interval(baud, seconds)
+        timing = f"Median target read {seconds * 1000:.1f} ms" if seconds else "Estimated from baud rate"
+        for ch in (1, 2):
+            if ch in self._jobs:
+                continue
+            spin = self.fields[f"CH{ch}.update_s"]
+            spin.setToolTip(f"Minimum {minimum * 1000:g} ms at {baud} baud. {timing}.")
+            if spin.minimum() != minimum:
+                spin.setMinimum(minimum)
+                self.update_sine_frequency_limit(ch)
+
+    def update_sine_frequency_limit(self, ch):
+        frequency = self.fields[f"CH{ch}.frequency_hz"]
+        if not self._value(ch, "amplitude"):
+            frequency.setMaximum(self.MAX_SINE_FREQUENCY)
+            frequency.setToolTip("The cadence limit applies to nonzero AC amplitude.")
+            return
+        dwell = self._value(ch, "offset_dwell_s") if self._value(ch, "offset_sweep") else None
+        interval = sine_setpoint_interval(self._value(ch, "update_s"), dwell)
+        # Round down to the spin box precision so its highest entry passes validation.
+        scale = 10 ** frequency.decimals()
+        limit = math.floor(sine_frequency_limit(interval) * scale) / scale
+        frequency.setMaximum(limit)
+        frequency.setToolTip(f"Up to {limit * 1000:g} mHz at a {interval:g} s setpoint interval "
+                             f"with {SETPOINTS_PER_SINE_PERIOD} updates per cycle.")
+
+    def _update_sweep_waveform_frequency(self, *_):
+        self.sweep_waveform.set_frequency(self._value(self.channel.currentIndex() + 1, "frequency_hz"))
 
     def _select_channel(self, index):
         # An expanded hidden channel must not force the active page to grow.
@@ -384,6 +597,7 @@ class Tec207LWidget(QtWidgets.QWidget):
         worker = Tec207LConnection(self.port.currentText().strip(), int(self.baudrate.currentText()), self.poll_seconds.value(), self)
         self._connection = worker
         worker.ready.connect(self._ready)
+        worker.link_timing.connect(self._set_link_timing)
         worker.sample.connect(self._sample)
         worker.command_done.connect(self._command_done)
         worker.warning.connect(self._message)
@@ -399,6 +613,7 @@ class Tec207LWidget(QtWidgets.QWidget):
         self._connected = True
         for ch, state in info["states"].items():
             self._fill_state(ch, state)
+        self.device_settings.connected_to(self._connection.port, self._connection.baudrate, info["firmware"])
         self._message(f"{info['model']} firmware {info['firmware']} connected; channel configuration read from device.")
         self._update_controls()
         if self._disconnect_requested:
@@ -423,8 +638,11 @@ class Tec207LWidget(QtWidgets.QWidget):
     def _disconnected(self):
         worker, self._connection = self._connection, None
         self._connected = False
+        self.update_link_limits()
         self._pending.clear()
+        self._device_request = None
         self._all_off_pending = False
+        self.device_settings.reset_connection()
         if not self._status.text().startswith("TEC207L stopped:"):
             self._message("Disconnected")
         if worker:
@@ -445,6 +663,21 @@ class Tec207LWidget(QtWidgets.QWidget):
         except Exception as exc:
             self._message(str(exc))
             return False
+
+    def _submit_device_command(self, ch, action, args=()):
+        if self._device_request is not None:
+            return
+        self._device_request = (ch, action)
+        if self._submit(ch, action, args):
+            self.device_settings.set_status("Waiting for the controller…")
+        else:
+            self._device_request = None
+            self.device_settings.set_status(self._status.text())
+            self._update_controls()
+
+    @QtCore.Slot(int, str, int)
+    def _write_device_setting(self, ch, register, value):
+        self._submit_device_command(ch, "write_device_setting", (register, value))
 
     def _apply(self, ch, action):
         try:
@@ -468,6 +701,22 @@ class Tec207LWidget(QtWidgets.QWidget):
 
     def _command_done(self, ch, action, result):
         self._pending.discard(ch)
+        requested = result["action"] if action == "error" else action
+        if self._device_request == (ch, requested):
+            self._device_request = None
+            if action == "error":
+                self.baudrate.setCurrentText(str(result["baudrate"]))
+                self.device_settings.set_link_rate(result["baudrate"])
+                self.device_settings.set_status(result["error"])
+            elif action == "read_device_settings":
+                self.device_settings.show_settings(result)
+            elif action == "read_device_diagnostics":
+                self.device_settings.show_diagnostics(result)
+            else:
+                self.baudrate.setCurrentText(str(result["baudrate"]))
+                self.device_settings.show_write_result(ch, result)
+            self._update_controls()
+            return
         if ch == 0 and (action == "all_off" or (action == "error" and result["action"] == "all_off")):
             self._all_off_pending = False
         if action == "read":
@@ -488,10 +737,15 @@ class Tec207LWidget(QtWidgets.QWidget):
         self._update_controls()
 
     def _job_settings(self, ch, kind):
-        names = ("minimum", "maximum", "increment", "dwell_s", "repeats", "center", "amplitude", "frequency_hz",
-                 "update_s", "cycles", "auto_output", "accuracy", "hold_s", "timeout_s", "limit")
+        names = ("center", "amplitude", "frequency_hz", "update_s", "cycles", "auto_output",
+                 "accuracy", "hold_s", "timeout_s", "limit")
         settings = {key: self._value(ch, key) for key in names}
         settings["mode"] = kind
+        if kind in {"sine", "sine_sweep"}:
+            settings["minimum_interval"] = self.fields[f"CH{ch}.update_s"].minimum()
+        if kind in {"range", "sine_sweep"}:
+            prefix = "offset_" if kind == "sine_sweep" else ""
+            settings.update({key: self._value(ch, prefix + key) for key in self.SWEEP_FIELDS})
         if kind in {"range", "sine", "sine_sweep"}:
             program, _, _ = make_program(settings)
             if program.minimum < -40 or program.maximum > 100:
@@ -525,6 +779,8 @@ class Tec207LWidget(QtWidgets.QWidget):
             job.finished.connect(lambda channel=ch: self._job_finished(channel))
             self._job_status[ch].setText(f"CH{ch}: starting {kind}")
             job.start()
+            if kind == "sine_sweep":
+                self._views.setCurrentWidget(self.sweep_waveform)
             self._update_controls()
         except Exception as exc:
             if reserved and (ch not in self._jobs or not self._jobs[ch].isRunning()):
@@ -541,6 +797,7 @@ class Tec207LWidget(QtWidgets.QWidget):
 
     def _job_completed(self, ch, result):
         self._job_status[ch].setText(f"CH{ch}: {'stopped' if result.get('aborted') else 'completed'}"
+                                     + (f" — {result['missed']} missed updates" if result.get("missed") else "")
                                      + (f"; {result['result_path']}" if result.get("result_path") else ""))
         if result.get("pid") and "results" not in result:
             self._fill_state(ch, {"pid": result["pid"]}, "pid")
@@ -670,22 +927,30 @@ class Tec207LWidget(QtWidgets.QWidget):
     def _update_controls(self):
         active = self._connection is not None
         idle_connection = self._connected and not self._disconnect_requested
+        shared_write = self._device_request == (0, "write_device_setting")
         for control in (self.port, self.baudrate, self.poll_seconds, self._refresh):
             control.setEnabled(not active)
         self._connect_button.setEnabled(not self._disconnect_requested or not active)
         self._connect_button.setText("Disconnect" if active else "Connect")
         for ch in (1, 2):
             for control in self._channel_editors[ch]:
-                editable = ((idle_connection or not active) and not self._all_off_pending
+                editable = ((idle_connection or not active) and not self._all_off_pending and not shared_write
                             and ch not in self._jobs and ch not in self._pending)
                 control.setEnabled(editable and (idle_connection or not isinstance(control, QtWidgets.QPushButton)))
         self._stop.setEnabled(idle_connection and self.channel.currentIndex() + 1 in self._jobs)
         self._all_off.setEnabled(idle_connection and not self._all_off_pending)
         self._log_button.setEnabled(idle_connection)
         self._export_button.setEnabled(self._export is None)
+        self.device_settings.update_controls(idle_connection, self._device_request is not None or self._all_off_pending,
+                                             set(self._jobs) | self._pending)
 
     def refresh_configuration(self):
         self._select_channel(self.channel.currentIndex())
+        self.device_settings.set_diagnostic_channel(self.channel.currentIndex() + 1)
+        for ch in (1, 2):
+            self._update_sine_fields(ch)
+        self._update_sweep_waveform_frequency()
+        self.sweep_waveform.refresh()
         self._update_controls()
         self._redraw()
 
@@ -695,4 +960,5 @@ class Tec207LWidget(QtWidgets.QWidget):
     def shutdown(self):
         if self._connection is not None:
             self._request_disconnect()
-        return self._connection is None and self._export is None
+        waveform_stopped = self.sweep_waveform.shutdown()
+        return self._connection is None and self._export is None and waveform_stopped

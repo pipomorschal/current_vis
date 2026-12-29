@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import csv
+from collections import deque
+from statistics import median
 import json
 from contextlib import nullcontext
 from datetime import datetime
@@ -15,6 +17,7 @@ from PySide6 import QtCore
 
 from tec207l.device import Tec207L
 from tec207l.autopid import run_autopid
+from tec207l.configuration import apply_setting, read_diagnostics, read_settings
 from tec207l.hwautotune import run_hw_autotune
 from tec207l.steptest import run_step_test
 from tec_sine import TecSineSettings, TecSineSweep
@@ -23,6 +26,21 @@ from tec_temperature_sweep import TecTemperatureSweep
 
 LOG_COLUMNS = ["Time", *[f"CH{ch}_{metric}" for ch in (1, 2)
                          for metric in ("temperature_C", "setpoint_C", "current_A", "resistance_ohm", "output_enabled")]]
+
+
+class Tec207LSineSettings(TecSineSettings):
+    MIN_UPDATE_SECONDS = 0.010
+
+
+def minimum_sine_interval(baudrate, query_seconds=0.):
+    # 8N1, up to 37 bytes for a TG write and echo including trailing NUL.
+    # A TG query replaces up to eight digits with '?'. Budget 5 ms for jitter.
+    seconds = max(370 / baudrate, query_seconds + 70 / baudrate) + .005
+    return max(Tec207LSineSettings.MIN_UPDATE_SECONDS, math.ceil(seconds * 1000) / 1000)
+
+
+def sine_setpoint_interval(update_seconds: float, dwell_seconds: float | None = None) -> float:
+    return update_seconds if dwell_seconds is None else min(update_seconds, dwell_seconds)
 
 
 def sample_row(channel, sample):
@@ -43,21 +61,26 @@ def write_history(path, records):
 
 def make_program(settings):
     mode = settings["mode"]
+    offsets = None
     if mode in {"range", "sine_sweep"}:
         offsets = TecTemperatureSweep(settings["minimum"], settings["maximum"], settings["increment"],
                                       settings["dwell_s"], settings["repeats"])
         if mode == "range":
             return offsets, offsets.duration_seconds, min(1., offsets.step_seconds)
-    sine = TecSineSettings(settings["center"], settings["amplitude"], settings["frequency_hz"], settings["update_s"])
-    if mode == "sine_sweep":
+    interval = sine_setpoint_interval(settings["update_s"], offsets.step_seconds if offsets is not None else None)
+    if interval < settings.get("minimum_interval", Tec207LSineSettings.MIN_UPDATE_SECONDS):
+        raise ValueError("Increase the update interval and DC dwell to match the serial link minimum")
+    sine = Tec207LSineSettings(settings["center"], settings["amplitude"], settings["frequency_hz"],
+                              settings["update_s"], setpoint_interval_seconds=interval)
+    if offsets is not None:
         program = TecSineSweep(sine, offsets)
-        return program, program.duration_seconds, min(program.interval_seconds, offsets.step_seconds)
+        return program, program.duration_seconds, interval
     if mode != "sine":
         raise ValueError("Unknown TEC207L temperature program")
     cycles = settings["cycles"]
     if type(cycles) is not int or cycles < 1:
         raise ValueError("Sine cycles must be a positive integer")
-    return sine, sine.period_seconds * cycles, sine.interval_seconds
+    return sine, sine.period_seconds * cycles, interval
 
 
 def apply_output_limit(device, channel, percent):
@@ -82,6 +105,7 @@ def apply_output_limit(device, channel, percent):
 
 
 class Tec207LConnection(QtCore.QThread):
+    link_timing = QtCore.Signal(int, float)
     ready = QtCore.Signal(object)
     sample = QtCore.Signal(int, object)
     command_done = QtCore.Signal(int, str, object)
@@ -95,16 +119,21 @@ class Tec207LConnection(QtCore.QThread):
         self.port, self.baudrate, self.poll_seconds = port, baudrate, poll_seconds
         self._device_factory = device_factory or Tec207L
         self.device = None
+        self.firmware = ""
         self.stop_event = threading.Event()
         self._commands = queue.Queue()
         self._state_lock = threading.Lock()
         self._busy = set()
+        self._query_times = deque(maxlen=6)
         self._pending = {1: 0, 2: 0}
+        self._device_write_pending = False
         self._log_handle = None
         self._log_writer = None
 
     def reserve_channel(self, channel):
         with self._state_lock:
+            if self._device_write_pending:
+                raise ValueError("Wait for the TEC207L device setting to finish")
             if channel in self._busy or self._pending[channel]:
                 raise ValueError(f"CH{channel} is busy; wait for the current operation")
             self._busy.add(channel)
@@ -117,6 +146,12 @@ class Tec207LConnection(QtCore.QThread):
         if self.stop_event.is_set() or self.device is None:
             raise ValueError("TEC207L is not connected")
         with self._state_lock:
+            if not channel and action == "write_device_setting":
+                if self._device_write_pending or self._busy or any(self._pending.values()):
+                    raise ValueError("Device-wide settings require both channels to be idle")
+                self._device_write_pending = True
+            if channel and self._device_write_pending:
+                raise ValueError("Wait for the TEC207L device setting to finish")
             if channel and channel in self._busy:
                 raise ValueError(f"CH{channel} is running a program")
             if channel:
@@ -131,6 +166,19 @@ class Tec207LConnection(QtCore.QThread):
 
     def _command(self, channel, action, args):
         dev = self.device
+        if action == "read_device_settings":
+            return read_settings(dev, self.firmware)
+        if action == "read_device_diagnostics":
+            return read_diagnostics(dev, args[0])
+        if action == "write_device_setting":
+            register, value = args
+            try:
+                actual = apply_setting(dev, channel, register, value, self.firmware)
+            finally:
+                if self.baudrate != dev.baudrate:
+                    self._query_times.clear()
+                self.baudrate = dev.baudrate
+            return {"register": register, "value": actual, "baudrate": self.baudrate}
         if action == "read":
             return dev.get_full_state(channel)
         if action == "read_pid":
@@ -192,17 +240,29 @@ class Tec207LConnection(QtCore.QThread):
             return str(args[0])
         raise ValueError(f"Unknown TEC207L operation: {action}")
 
+    def _read_target(self, channel):
+        started = time.monotonic()
+        value = self.device.get_target_temp(channel)
+        elapsed = time.monotonic() - started
+        # Exclude contention from running programs. Never retime an active sine.
+        with self._state_lock:
+            if not self._busy:
+                self._query_times.append(elapsed)
+                if channel == 2:
+                    self.link_timing.emit(self.baudrate, median(self._query_times))
+        return value
+
     def run(self):
         try:
             self.device = self._device_factory(self.port, self.baudrate)
             self.device.on_transaction = lambda direction, data: self.transaction.emit(f"{direction} {data!r}")
             self.device.connect()
-            model, firmware = self.device.get_model(), self.device.get_firmware()
+            model, self.firmware = self.device.get_model(), self.device.get_firmware()
             if model != "TEC207L":
                 raise ValueError(f"Expected TEC207L, received {model}")
             # Connecting only reads the hardware; GUI/config defaults are never written.
             states = {ch: self.device.get_full_state(ch) for ch in (1, 2)}
-            self.ready.emit({"model": model, "firmware": firmware, "states": states})
+            self.ready.emit({"model": model, "firmware": self.firmware, "states": states})
             deadline, failures = 0., 0
             while not self.stop_event.is_set():
                 try:
@@ -212,19 +272,23 @@ class Tec207LConnection(QtCore.QThread):
                 else:
                     try:
                         result = self._command(channel, action, args)
-                        self.command_done.emit(channel or 0, action, result)
+                        completed_action = action
                     except Exception as exc:
                         self.warning.emit(f"{action} CH{channel or '1/2'}: {exc}")
-                        self.command_done.emit(channel or 0, "error", {"action": action, "error": str(exc)})
+                        result = {"action": action, "error": str(exc), "baudrate": self.baudrate}
+                        completed_action = "error"
                     finally:
-                        if channel:
-                            with self._state_lock:
+                        with self._state_lock:
+                            if channel:
                                 self._pending[channel] -= 1
+                            elif action == "write_device_setting":
+                                self._device_write_pending = False
+                    self.command_done.emit(channel or 0, completed_action, result)
                 if time.monotonic() < deadline:
                     continue
                 try:
                     for ch in (1, 2):
-                        sample = {"actual": self.device.get_actual_temp(ch), "target": self.device.get_target_temp(ch),
+                        sample = {"actual": self.device.get_actual_temp(ch), "target": self._read_target(ch),
                                   "current": self.device.get_output_current(ch), "resistance": self.device.get_sensor_resistance(ch),
                                   "enable": self.device.get_enable(ch), "limit": self.device.get_max_output(ch),
                                   "monotonic": time.monotonic(),
@@ -330,22 +394,28 @@ class Tec207LJob(QtCore.QThread):
                     self.progress.emit(self.channel, f"range: {value:.5f} °C; step {step + 1}/{program.step_count}")
                     self.stop_event.wait(program.step_seconds)
                 return {"ok": not self.stop_event.is_set(), "aborted": self.stop_event.is_set()}
+            last_tick, missed = -1, 0
             while not self.stop_event.is_set():
                 elapsed = time.monotonic() - started
                 if elapsed >= duration:
+                    missed += max(0, math.ceil(duration / interval - 1e-10) - last_tick - 1)
                     break
+                tick = math.floor(elapsed / interval)
+                missed += max(0, tick - last_tick - 1)
+                last_tick = tick
                 value = program.target_at(elapsed)
                 if previous is None or abs(value - previous) >= .000005:
                     self.device.set_target_temp(self.channel, value)
                     previous = value
-                    self.progress.emit(self.channel, f"{self.kind}: {value:.5f} °C; {elapsed:.1f}/{duration:.1f} s")
+                    warning = f" — behind schedule, {missed} missed updates" if missed else ""
+                    self.progress.emit(self.channel, f"{self.kind}: {value:.5f} °C; {elapsed:.1f}/{duration:.1f} s{warning}")
                 elapsed = time.monotonic() - started
                 next_tick = (math.floor(elapsed / interval) + 1) * interval
                 if isinstance(program, TecSineSweep):
                     dwell = program.offsets.step_seconds
                     next_tick = min(next_tick, (math.floor(elapsed / dwell) + 1) * dwell)
                 self.stop_event.wait(max(0., min(next_tick, duration) - elapsed))
-            return {"ok": not self.stop_event.is_set(), "aborted": self.stop_event.is_set()}
+            return {"ok": not self.stop_event.is_set(), "aborted": self.stop_event.is_set(), "missed": missed}
         finally:
             self.device.set_target_temp(self.channel, target)
 

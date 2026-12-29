@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy.signal import butter, decimate, sosfiltfilt
 
 from signal_data_class import SignalData
 
@@ -88,6 +89,43 @@ class Analysis:
                 result[start:end] = _filter_finite_segment(values[start:end])
             start = end
         return result
+
+    @staticmethod
+    def bandpass_filter(data: SignalData, center_hz: float) -> tuple[np.ndarray, np.ndarray]:
+        """Return time and amplitude for a zero-phase band-pass with ±10% cutoffs."""
+        time = data.time
+        values = data.amplitude
+        if time.ndim != 1 or values.shape != time.shape or time.size < 2 or np.iscomplexobj(values):
+            raise ValueError("A real waveform with matching time samples is required.")
+        if not np.isfinite(center_hz) or center_hz <= 0:
+            raise ValueError("The band-pass frequency must be positive.")
+        span = float(time[-1] - time[0])
+        if not np.isfinite(span) or span <= 0:
+            raise ValueError("Band-pass filtering requires increasing time samples.")
+        interval = span / (time.size - 1)
+        sample_rate = (time.size - 1) / span
+        if not np.isfinite(sample_rate):
+            raise ValueError("The waveform sample rate is out of range.")
+        low, high = 0.9 * center_hz, 1.1 * center_hz
+        if high >= sample_rate / 2:
+            raise ValueError(f"Needs a sample rate above {2 * high:g} samples/s.")
+        if span < 1 / center_hz:
+            raise ValueError(f"Needs at least {1 / center_hz:g} s of waveform data.")
+        if not np.all(np.isfinite(values)) or not np.allclose(np.diff(time), interval, rtol=0.01, atol=0):
+            raise ValueError("Band-pass filtering requires finite, uniformly sampled data.")
+
+        # Reduce excessive oversampling before designing a filter for a slow thermal frequency.
+        while sample_rate > 256 * center_hz:
+            values = decimate(values, 8, zero_phase=True)
+            time = time[::8]
+            sample_rate /= 8
+        sos = butter(2, [low, high], btype="bandpass", fs=sample_rate, output="sos")
+        # A narrow band needs time to settle on both passes, especially at thermal frequencies.
+        padding = min(values.size - 1, int(np.ceil(sample_rate / (high - low))))
+        try:
+            return time, sosfiltfilt(sos, values, padlen=padding)
+        except ValueError as exc:
+            raise ValueError("The waveform has too few samples for the band-pass.") from exc
 
     @staticmethod
     def window(name: str, n: int) -> np.ndarray:

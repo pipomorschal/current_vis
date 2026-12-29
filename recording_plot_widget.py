@@ -9,6 +9,7 @@ from PySide6 import QtCore, QtWidgets
 import pyqtgraph as pg
 
 from data_manager_signal_loader import DataManager
+from plot_panel_widget import OverlayPlotItem, csv_curve_name
 from recording_analysis import recording_amplitude, recording_amplitudes, recording_harmonic_analysis
 from tec_sine_trace import is_trace_path, load_trace, trace_plot_series, DMM_SAMPLE, TEC_SAMPLE
 from rf_capture import is_rf_path
@@ -204,6 +205,8 @@ class RecordingWorker(QtCore.QObject):
 
 
 class RecordingPlotWidget(QtWidgets.QWidget):
+    open_in_time_requested = QtCore.Signal(str)
+
     def __init__(self):
         super().__init__()
         self._thread = None
@@ -314,32 +317,26 @@ class RecordingPlotWidget(QtWidgets.QWidget):
         controls.addStretch()
         layout = QtWidgets.QVBoxLayout(self)
         self.time_axis = RecordingTimeAxis()
-        self.plot = pg.PlotWidget(title="Optical peak amplitudes per recording",
-                                  axisItems={"bottom": self.time_axis})
+        plot_item = OverlayPlotItem(title="Optical peak amplitudes per recording", axisItems={"bottom": self.time_axis})
+        self.plot = pg.PlotWidget(plotItem=plot_item)
         self.plot.setBackground("w")
         self.plot.showGrid(x=True, y=True, alpha=0.3)
         self.legend = self.plot.addLegend(labelTextColor="#333333")
-        self.temperature_view = pg.ViewBox()
-        self.current_view = pg.ViewBox()
-        self.plot.scene().addItem(self.temperature_view)
-        self.plot.scene().addItem(self.current_view)
+        self.temperature_view = plot_item.add_overlay_view()
+        self.current_view = plot_item.add_overlay_view()
         self.plot.showAxis("right")
         self.temperature_axis = self.plot.getAxis("right")
         self.temperature_axis.linkToView(self.temperature_view)
         self.current_axis = pg.AxisItem("right")
         self.plot.plotItem.layout.addItem(self.current_axis, 2, 3)
         self.current_axis.linkToView(self.current_view)
-        self.voltage_view = pg.ViewBox()
-        self.thd_view = pg.ViewBox()
+        self.voltage_view = plot_item.add_overlay_view()
+        self.thd_view = plot_item.add_overlay_view()
         self.voltage_axis = pg.AxisItem("right")
         self.thd_axis = pg.AxisItem("right")
         for column, view, axis in ((4, self.voltage_view, self.voltage_axis), (5, self.thd_view, self.thd_axis)):
-            self.plot.scene().addItem(view)
             self.plot.plotItem.layout.addItem(axis, 2, column)
             axis.linkToView(view)
-            view.setXLink(self.plot.getViewBox())
-        self.temperature_view.setXLink(self.plot.getViewBox())
-        self.current_view.setXLink(self.plot.getViewBox())
         self.plot.getViewBox().sigResized.connect(self._sync_overlay_views)
         self._curves = {}
         self._sync_overlay_views()
@@ -352,6 +349,9 @@ class RecordingPlotWidget(QtWidgets.QWidget):
         self.table.setHorizontalHeaderLabels(["File", "Capture time", "50 Hz peak amplitude", "Ambient (°C)", "TEC (°C)", "Reference peak (A)"])
         self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.cellDoubleClicked.connect(self._open_recording_row)
+        self.table.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_recording_menu)
         layout.addWidget(self.table, 1)
         self.errors = QtWidgets.QPlainTextEdit()
         self.errors.setReadOnly(True)
@@ -379,17 +379,11 @@ class RecordingPlotWidget(QtWidgets.QWidget):
         return spin
 
     def _sync_overlay_views(self):
-        main = self.plot.getViewBox()
         for view in (self.temperature_view, self.current_view, self.voltage_view, self.thd_view):
-            view.setGeometry(main.sceneBoundingRect())
-            view.linkedViewChanged(main, view.XAxis)
+            self.plot.plotItem.sync_overlay_view(view)
 
     def _clear_curves(self):
         self.plot.clear()
-        self.temperature_view.clear()
-        self.current_view.clear()
-        self.voltage_view.clear()
-        self.thd_view.clear()
         self.legend.clear()
         self._curves = {}
         self.temperature_axis.hide()
@@ -399,8 +393,9 @@ class RecordingPlotWidget(QtWidgets.QWidget):
 
     def _add_overlay(self, key, x, y, view, color, label):
         curve = pg.PlotDataItem(x, y, pen=pg.mkPen(color, width=1.5),
-                               symbol="o", symbolSize=5, symbolBrush=color, symbolPen=color, connect="finite")
-        view.addItem(curve)
+                               symbol="o", symbolSize=5, symbolBrush=color, symbolPen=color, connect="finite",
+                               name=csv_curve_name(label))
+        self.plot.plotItem.add_overlay_curve(curve, view)
         self.legend.addItem(curve, label)
         self._curves[key] = curve
 
@@ -408,6 +403,26 @@ class RecordingPlotWidget(QtWidgets.QWidget):
         path = QtWidgets.QFileDialog.getExistingDirectory(self, "Recording directory", self.directory.text())
         if path:
             self.directory.setText(path)
+
+    def _recording_path_at_row(self, row: int) -> str | None:
+        item = self.table.item(row, 0)
+        return item.data(QtCore.Qt.ItemDataRole.UserRole) if item is not None else None
+
+    @QtCore.Slot(int, int)
+    def _open_recording_row(self, row: int, _column: int):
+        path = self._recording_path_at_row(row)
+        if path:
+            self.open_in_time_requested.emit(path)
+
+    @QtCore.Slot(QtCore.QPoint)
+    def _show_recording_menu(self, position: QtCore.QPoint):
+        path = self._recording_path_at_row(self.table.indexAt(position).row())
+        if not path:
+            return
+        menu = QtWidgets.QMenu(self.table)
+        menu.addAction("Open in Time…", lambda: self.open_in_time_requested.emit(path))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self.table.viewport().mapToGlobal(position))
 
     def load_recordings(self):
         if self._thread is not None:
@@ -422,6 +437,7 @@ class RecordingPlotWidget(QtWidgets.QWidget):
             return
         hp, lp, frequencies = options
         try:
+            folder = folder.absolute()
             paths = sorted((p for p in (folder.rglob("*") if self.recursive.isChecked() else folder.iterdir())
                             if p.is_file() and not is_rf_path(p)
                             and p.suffix.lower() in {".csv", ".h5", ".hdf5"}), key=natural_key)
@@ -725,6 +741,8 @@ class RecordingPlotWidget(QtWidgets.QWidget):
                 for j, value in enumerate(values):
                     item = QtWidgets.QTableWidgetItem(value)
                     item.setToolTip(path)
+                    if j == 0:
+                        item.setData(QtCore.Qt.ItemDataRole.UserRole, path)
                     table.setItem(i, j, item)
             header.setMinimumSectionSize(90)
             header.setResizeContentsPrecision(1000)

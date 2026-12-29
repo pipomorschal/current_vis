@@ -56,6 +56,21 @@ setpoints, current, sensor resistance and output state for both channels.
 The monitoring interval is configurable under **Connection timing**; actual
 sampling also includes serial transaction time.
 
+Open **Device settings** and click **Read settings** to load the controller's
+registers. Each **Apply** button writes one register and verifies its readback.
+The UART (TTL) and RS-485 baud controls change the rates stored on the TEC207L.
+**PC baud** in the connection sidebar selects the rate used by the COM port.
+Both outputs must be off for device-wide changes. If a baud write changes the
+active link, the app verifies the new rate and updates **PC baud**.
+
+For sine and DC offset sweeps, **Temperature ramp rate** (`SPEED`) shows the
+firmware-scaled value in °C/s. Zero removes the device ramp limit. The pane also
+offers the cooling/heating ratio (`CHRATIO`), PWM output frequency (`FPWM`),
+and channel control mode (`CONTMODE`). **Read CH1 diagnostics** or **Read CH2 diagnostics**
+shows the setpoint, sensor readings, signed output voltage, output ceiling, and
+the controller's internal temperature and decoded fault word. See the
+[SenseFuture communication protocol, sections 3.3 and 3.5](https://cdn.shoplazza.com/e3c6c40e425cb9716eaffabc003f4a63.pdf).
+
 The **Max output** controls at the top are separate for CH1 and CH2, so different
 TEC elements can use different ceilings. Each accepts **0–90 % Vin** (percentage
 of that channel's input/supply voltage), as defined by the manufacturer's
@@ -76,15 +91,28 @@ mouse-wheel protection. Each channel supports:
 - **Temperature range sweep**: minimum, maximum, increment, dwell and repeat count
   (default N=1). Each target is held for the configured dwell after its write.
 - **Sine / DC offset sweep**: center, AC amplitude (including zero), frequency,
-  update interval and cycle count. Enable **Sweep DC offset** to use the range
-  sweep's limits, dwell and repeats. Sine phase follows elapsed wall-clock time;
-  its update interval must provide at least 20 points per nonzero AC cycle.
+  update interval and cycle count. Enable **Sweep DC offset** to enter a separate
+  minimum, maximum, increment, dwell and repeat count. Sine phase follows elapsed
+  wall-clock time. The frequency field adjusts to allow at least 20 setpoint
+  scheduled updates per nonzero AC cycle. The minimum interval accounts for
+  PC baud, the median of up to six recent idle target reads, and 5 ms of margin.
+  At 460800 baud with fast replies, 10 ms allows a 5 Hz setpoint sine. Hover
+  over **Update interval** for the current minimum. Running programs keep their
+  timing and report missed updates in channel status. The separate monitoring
+  poll interval and the thermal response of the hardware are independent.
+  During the DC sweep, the shorter of the update interval and dwell sets the cadence.
 - **PID / auto-tuning**: manual PID, the controller's own AUTOPID routine, and
   the standalone project's Ziegler-Nichols oscillation search at the current
   hardware setpoint. Ziegler-Nichols temporarily selects cool/heat and P-only
   control; it enables the output as part of tuning.
 - **Step response test**: configurable target list, tolerance, continuous hold
   interval and per-step timeout, with a results table and automatic CSV export.
+
+**Sweep waveform** shows the primary waveform loaded or captured in **Time**.
+While the view is open, it also follows newly completed scope captures from
+**Time** logging. Toggle the unfiltered waveform, the band-pass at the selected
+TEC channel's sine frequency (±10%), and the 45–55 Hz band-pass independently.
+The view reports when a waveform is too short or sampled too slowly for a filter.
 
 **Ziegler-Nichols settings** is a separate, initially collapsed section for each
 channel. Defaults are P=2000 through P=200000, 30 seconds settling and 600 seconds
