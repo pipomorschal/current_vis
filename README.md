@@ -108,10 +108,28 @@ mouse-wheel protection. Each channel supports:
 - **Step response test**: configurable target list, tolerance, continuous hold
   interval and per-step timeout, with a results table and automatic CSV export.
 
-**Sweep waveform** uses the primary oscilloscope channel from **Time**. Start a
-single capture or repeated scope logging there. Readback continues when this
-view is hidden or Time plot updates are disabled. Toggle the unfiltered waveform,
-the band-pass at the selected
+**Sweep waveform** has its own **Oscilloscope / DMM** selector. Open
+**Instrument settings** to choose a VISA resource and channel or configure a
+Keithley 2000 over RS-232. The dialog can copy settings from **Time** or
+**TEC sine**. Choose a COM port separate from the TEC207L.
+
+Use **Start logging** for an independent session or check **Log with DC sweep**
+before starting a sine DC offset sweep. An automatically started logger stops
+with its sweep. A logging failure stops the associated automatic sweep.
+The sidebar's **Data logging / export** folder receives a timestamped peak CSV,
+including the active DC offset and latest measured temperature when available.
+Scope recordings also save one HDF5 file per capture. DMM recordings save a
+second CSV with every reading at its original timestamp.
+
+The serial DMM polls at most 10 times/s. Use **DC voltage** for a voltage
+waveform, allow more than a full modulation period per DC step and use the
+scope for the 50 Hz band. DMM filtering uses a rolling window with small
+timing variations interpolated onto a regular grid. A DC step or a long gap
+starts a new window. Unavailable peaks are left blank in the CSV.
+
+In oscilloscope mode, when the local logger is idle, the view also follows the
+primary waveform from **Time** even if Time logging plot updates are disabled.
+Toggle the unfiltered waveform, the band-pass at the selected
 TEC channel's sine frequency (±10%), and the 45–55 Hz band-pass independently.
 Peak amplitudes come from sine fits to the filtered scope signal in its original
 units. The lower plot tracks peaks by capture number. Changing the TEC channel,

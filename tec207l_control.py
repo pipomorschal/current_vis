@@ -341,6 +341,7 @@ class Tec207LJob(QtCore.QThread):
         self.device, self.channel, self.kind, self.settings = device, channel, kind, dict(settings)
         self.stop_event = threading.Event()
         self.force_off = threading.Event()
+        self.program_started = self.program = None
 
     def _zn_tune(self, callbacks, limit):
         path = Path(self.settings["result_path"]) if self.settings.get("result_path") else None
@@ -382,6 +383,7 @@ class Tec207LJob(QtCore.QThread):
         program, duration, interval = make_program(self.settings)
         target = self.device.get_target_temp(self.channel)
         started, previous = time.monotonic(), None
+        self.program, self.program_started = program, started
         try:
             if isinstance(program, TecTemperatureSweep):
                 # Complete every step and repetition, even when serial I/O or

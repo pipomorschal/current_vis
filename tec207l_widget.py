@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime
 import math
+import time
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ from signal_analysis_utils import Analysis
 from signal_data_class import SignalData
 from tec_sine import SETPOINTS_PER_SINE_PERIOD, sine_frequency_limit
 from tec207l_settings_widget import Tec207LSettingsWidget
+from tec207l_acquisition import SweepAcquisition, uniform_meter_data
 from ui_controls import CollapsibleSection
 from tec207l.configuration import BAUD_RATES
 from tec207l.device import OUTPUT_MODES, SENSOR_MODELS
@@ -56,7 +58,12 @@ class SweepBandpassWorker(QtCore.QThread):
             if self.isInterruptionRequested():
                 break
             try:
-                t, y, self.peaks[name] = Analysis.bandpass_readback(self.data, frequency)
+                data = self.data
+                if data.metadata.get("source") == "Keithley 2000":
+                    if name == "line":
+                        raise ValueError("Needs more than 110 samples/s. Select Oscilloscope.")
+                    data = uniform_meter_data(data)
+                t, y, self.peaks[name] = Analysis.bandpass_readback(data, frequency)
                 self.traces[name] = t, y
             except Exception as exc:
                 self.errors[name] = str(exc)
@@ -67,6 +74,7 @@ class SweepWaveformWidget(QtWidgets.QWidget):
         super().__init__(parent)
         self.data: SignalData | None = None
         self._frequency_hz = 0.001
+        self.acquisition = None
         self._worker: SweepBandpassWorker | None = None
         self._traces = {}
         self._peaks = {}
@@ -99,7 +107,7 @@ class SweepWaveformWidget(QtWidgets.QWidget):
         self.readout.setWordWrap(True)
         layout.addWidget(self.readout)
         self.plot = PlotPanel("Sweep waveform")
-        self.trend = PlotPanel("Scope peak amplitudes")
+        self.trend = PlotPanel("Peak amplitudes")
         splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
         splitter.addWidget(self.plot)
         splitter.addWidget(self.trend)
@@ -152,7 +160,8 @@ class SweepWaveformWidget(QtWidgets.QWidget):
         data = self.data
         if data is None or not data.n_samples:
             self.plot.clear()
-            self._status.setText("Load or capture a waveform in the Time tab.")
+            self._status.setText("Start logging to acquire readings." if self.acquisition and self.acquisition.meter
+                                 else "Start logging here or load a waveform in Time.")
             return
         if data.time.ndim != 1 or data.time.shape != data.amplitude.shape or np.iscomplexobj(data.amplitude):
             self.plot.clear()
@@ -183,7 +192,8 @@ class SweepWaveformWidget(QtWidgets.QWidget):
         unit = data.metadata.get("amplitude_unit")
         def display(name):
             return f"{self._peaks[name]:.6g} {unit or ''}".strip() if name in self._peaks else "—"
-        origin = f"Scope #{self._capture_number}" if self._capture_number else "Time preview"
+        meter = data.metadata.get("source") == "Keithley 2000"
+        origin = "DMM" if meter else (f"Scope #{self._capture_number}" if self._capture_number else "Time preview")
         self.readout.setText(f"{origin}    Peak at {self._frequency_hz:g} Hz: {display('ac')}    "
                              f"Peak at 50 Hz: {display('line')}")
         history = {}
@@ -194,7 +204,7 @@ class SweepWaveformWidget(QtWidgets.QWidget):
                     history[labels[name]] = (x, y)
         self.trend.setVisible(bool(history))
         if history:
-            self.trend.set_axis_labels(bottom="Scope capture", left=f"Peak ({unit})" if unit else "Peak")
+            self.trend.set_axis_labels(bottom="Elapsed (s)" if meter else "Scope capture", left=f"Peak ({unit})" if unit else "Peak")
             self.trend.set_traces(history)
             for curve in [self.trend._curve, *self.trend._additional_curves]:
                 curve.setSymbol("o")
@@ -209,7 +219,8 @@ class SweepWaveformWidget(QtWidgets.QWidget):
         if worker.cancelled:
             return
         if worker.capture_number is not None:
-            self._history.append((worker.capture_number, worker.peaks.get("ac", np.nan),
+            x = worker.data.time[-1] if worker.data.metadata.get("source") == "Keithley 2000" else worker.capture_number
+            self._history.append((x, worker.peaks.get("ac", np.nan),
                                   worker.peaks.get("line", np.nan)))
         if (worker.data is self.data and worker.frequency_hz == self._frequency_hz
                 and worker.capture_number == self._capture_number):
@@ -217,6 +228,8 @@ class SweepWaveformWidget(QtWidgets.QWidget):
             self._peaks = worker.peaks
             self._errors = worker.errors
             self._filter_ready = True
+        if self.acquisition:
+            self.acquisition.filtered(worker)
         self.refresh()
 
     def showEvent(self, event):
@@ -240,6 +253,7 @@ class Tec207LWidget(QtWidgets.QWidget):
         super().__init__(parent)
         self._connection = None
         self._connected = False
+        self.connected_since = 0.
         self._disconnect_requested = False
         self._jobs = {}
         self._pending = set()
@@ -429,6 +443,10 @@ class Tec207LWidget(QtWidgets.QWidget):
         self.plot.set_axis_labels(bottom="Elapsed time", bottom_units="s", left="Temperature (°C)")
         self._views.addTab(self.plot, "Live temperatures")
         self.sweep_waveform = SweepWaveformWidget()
+        self.acquisition = SweepAcquisition(self, self.sweep_waveform)
+        self.sweep_waveform.acquisition = self.acquisition
+        self.sweep_waveform.layout().insertWidget(0, self.acquisition)
+        self.acquisition.busy_changed.connect(self._update_controls)
         self.waveform_traces = self.sweep_waveform.checks
         self._views.addTab(self.sweep_waveform, "Sweep waveform")
         for ch in (1, 2):
@@ -590,6 +608,8 @@ class Tec207LWidget(QtWidgets.QWidget):
                              f"with {SETPOINTS_PER_SINE_PERIOD} updates per cycle.")
 
     def _update_sweep_waveform_frequency(self, *_):
+        if self.acquisition.active:
+            return
         channel = self.channel.currentIndex() + 1
         self.sweep_waveform.set_frequency(self._value(channel, "frequency_hz"), channel)
 
@@ -660,8 +680,13 @@ class Tec207LWidget(QtWidgets.QWidget):
         if not self.port.currentText().strip():
             self._message("Select a TEC207L COM port first.")
             return
+        if (self.acquisition.active and self.acquisition.meter
+                and self.acquisition.config.port.casefold() == self.port.currentText().strip().casefold()):
+            self._message("The DMM is using that COM port. Select a separate TEC207L port.")
+            return
         self._disconnect_requested = False
         worker = Tec207LConnection(self.port.currentText().strip(), int(self.baudrate.currentText()), self.poll_seconds.value(), self)
+        self.connected_since = time.monotonic()
         self._connection = worker
         worker.ready.connect(self._ready)
         worker.link_timing.connect(self._set_link_timing)
@@ -838,6 +863,11 @@ class Tec207LWidget(QtWidgets.QWidget):
             settings = self._job_settings(ch, kind)
             self._connection.reserve_channel(ch)
             reserved = True
+            if kind == "sine_sweep" and self.acquisition.auto.isChecked():
+                if self.acquisition.active and (self.acquisition.channel != ch or self.acquisition.stopping):
+                    raise ValueError("Wait for the other sweep logger to stop first.")
+                if not self.acquisition.active:
+                    self.acquisition.start(ch, automatic=True)
             job = Tec207LJob(self._connection.device, ch, kind, settings, self)
             self._jobs[ch] = job
             job.progress.connect(self._job_progress)
@@ -855,6 +885,8 @@ class Tec207LWidget(QtWidgets.QWidget):
                 if job:
                     job.deleteLater()
                 self._connection.release_channel(ch)
+                if self.acquisition.auto_channel == ch:
+                    self.acquisition.stop()
             self._message(str(exc))
 
     def _job_progress(self, channel, text):
@@ -877,6 +909,8 @@ class Tec207LWidget(QtWidgets.QWidget):
                 self._results.setItem(index, col, QtWidgets.QTableWidgetItem("—" if value is None else str(value)))
 
     def _job_finished(self, ch):
+        if self.acquisition.auto_channel == ch:
+            self.acquisition.stop()
         job = self._jobs.pop(ch)
         self._connection.release_channel(ch)
         job.deleteLater()
@@ -1010,8 +1044,13 @@ class Tec207LWidget(QtWidgets.QWidget):
         self._export_button.setEnabled(self._export is None)
         self.device_settings.update_controls(idle_connection, self._device_request is not None or self._all_off_pending,
                                              set(self._jobs) | self._pending)
+        if self.acquisition.active:
+            ch = self.acquisition.channel
+            for name in ("frequency_hz", "amplitude", "update_s", "offset_dwell_s", "offset_sweep"):
+                self.fields[f"CH{ch}.{name}"].setEnabled(False)
 
     def refresh_configuration(self):
+        self.acquisition.describe()
         self._select_channel(self.channel.currentIndex())
         self.device_settings.set_diagnostic_channel(self.channel.currentIndex() + 1)
         for ch in (1, 2):
@@ -1022,10 +1061,13 @@ class Tec207LWidget(QtWidgets.QWidget):
         self._redraw()
 
     def configuration_busy(self):
-        return self._connection is not None or self._export is not None
+        return self._connection is not None or self._export is not None or self.acquisition.active
 
     def shutdown(self):
         if self._connection is not None:
             self._request_disconnect()
+        if self.acquisition.active:
+            self.acquisition.stop()
+            return False
         waveform_stopped = self.sweep_waveform.shutdown()
         return self._connection is None and self._export is None and waveform_stopped

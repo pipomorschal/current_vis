@@ -50,6 +50,7 @@ def controls_for(window):
         for name, value in vars(owner).items():
             if not name.startswith("_"):
                 visit(f"{section}.{name}", value)
+    visit("tec207l.acquisition", window.tec207l_widget.acquisition.controls)
     return controls
 
 
@@ -92,6 +93,9 @@ def load_configuration(window, path):
     controls = controls_for(window)
     settings = payload["settings"].copy()
     tec207l = window.tec207l_widget
+    for key in tec207l.acquisition.controls:
+        if key.startswith("meter_") and "tec_sine." + key in settings:
+            settings.setdefault("tec207l.acquisition." + key, settings["tec_sine." + key])
     tec207l_frequencies = {tec207l.fields[f"CH{channel}.frequency_hz"] for channel in (1, 2)}
     tec207l_intervals = {tec207l.fields[f"CH{channel}.update_s"] for channel in (1, 2)}
     # Older profiles used the ordinary temperature range for the sine's DC offsets.
@@ -178,4 +182,4 @@ def load_configuration(window, path):
             window.check_time_auto_range.setChecked(window.spin_start.value() == window.spin_end.value())
     finally:
         blockers.clear()
-    return len(changes) + len(frequency_changes)
+    return len(changes) + len(frequency_changes) + len(interval_changes)

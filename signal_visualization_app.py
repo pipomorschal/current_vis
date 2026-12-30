@@ -261,6 +261,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tec_pid_widget = TecPidWidget()
         self.tec_sine_widget = TecSineWidget()
         self.tec207l_widget = Tec207LWidget()
+        self.tec207l_widget.acquisition.window_owner = self
+        self.tec207l_widget.acquisition.busy_changed.connect(self._sweep_acquisition_busy)
         self.playback_widget = CapturePlaybackWidget()
         self.mini_game_widget = MiniGameWidget()
 
@@ -1048,6 +1050,13 @@ class MainWindow(QtWidgets.QMainWindow):
             for control, enabled in zip(controls, previous):
                 control.setEnabled(enabled)
 
+    def _sweep_acquisition_busy(self, busy):
+        if self.tec207l_widget.acquisition.meter:
+            self.tec_sine_widget.external_meter_busy = busy
+            self.tec_sine_widget.meter_start_button.setEnabled(not busy)
+        else:
+            self._on_pid_hardware_busy_changed(busy)
+
     def _on_pid_hardware_busy_changed(self, busy: bool):
         self._on_sweep_hardware_busy_changed(busy)
         self.sweep_widget.set_external_hardware_busy(busy)
@@ -1212,6 +1221,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage(f"{len(resources)} VISA-Ressource(n) gefunden", 4000)
 
     def _acquire_scope_data(self):
+        acquisition = self.tec207l_widget.acquisition
+        if acquisition.active and not acquisition.meter:
+            self.statusBar().showMessage("Stop TEC207L scope logging first.")
+            return
         if self._tec_shutdown_worker is not None:
             return
         if self._scope_logging_active:
@@ -1552,7 +1565,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_save_loaded.setEnabled(True)
 
         show_sweep_waveform = self.tec207l_widget.sweep_waveform.isVisible()
-        self.tec207l_widget.sweep_waveform.set_capture(data)
+        acquisition = self.tec207l_widget.acquisition
+        if not acquisition.active and not acquisition.meter:
+            self.tec207l_widget.sweep_waveform.set_capture(data)
         if not self._scope_capture_is_logging or self.check_scope_log_update_plots.isChecked():
             self.data = data
             self._sync_column_choices_from_data()
@@ -1949,7 +1964,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_time_channels()
         if self.data is not self._sweep_time_source:
             self._sweep_time_source = self.data
-            self.tec207l_widget.sweep_waveform.set_data(self.data)
+            acquisition = self.tec207l_widget.acquisition
+            if not acquisition.active and not acquisition.meter:
+                self.tec207l_widget.sweep_waveform.set_data(self.data)
         if self.data is None:
             self.btn_save_loaded.setEnabled(False)
             self.time_plot.clear()

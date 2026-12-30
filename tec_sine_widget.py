@@ -238,6 +238,7 @@ class TecSineWidget(QtWidgets.QWidget):
         self._temperature_worker = None
         self._last_temperature = None
         self.meter_worker = None
+        self.external_meter_busy = False
         self.meter_readings = deque(maxlen=5000)
         self._meter_started_with_sine = False
         self.meter_serial_details = ""
@@ -700,6 +701,9 @@ class TecSineWidget(QtWidgets.QWidget):
                                  command_terminator=self.meter_terminator.currentText())
 
     def start_meter(self):
+        if self.external_meter_busy:
+            self.meter_status.setText("Stop TEC207L DMM logging first.")
+            return False
         if self.meter_worker is not None:
             return True
         try:
