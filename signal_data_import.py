@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 import logging
 import time
@@ -229,6 +230,9 @@ class OscilloscopeImporter:
 
 	@classmethod
 	def _read_channels(cls, inst, config):
+		# Timestamp the stopped record before the potentially long VISA transfer.
+		stopped = time.monotonic()
+		stamp = datetime.now().astimezone().isoformat()
 		channels = config.capture_channels()
 		if config.match_scope_display:
 			# Read display geometry once for all channels in this stopped acquisition.
@@ -238,6 +242,7 @@ class OscilloscopeImporter:
 		else:
 			traces = {channel: cls._read_channel(inst, config, channel) for channel in channels}
 		data = traces[channels[0]]
+		data.metadata.update(scope_stopped_at=stamp, scope_stopped_monotonic=str(stopped))
 		data.channels = {channel: traces[channel] for channel in channels[1:]
 		                 if channel in {c.strip().upper() for c in config.additional_channels}}
 		if config.reference_channel:

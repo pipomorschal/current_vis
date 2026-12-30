@@ -1051,10 +1051,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 control.setEnabled(enabled)
 
     def _sweep_acquisition_busy(self, busy):
-        if self.tec207l_widget.acquisition.meter:
+        acquisition = self.tec207l_widget.acquisition
+        if acquisition.meter:
             self.tec_sine_widget.external_meter_busy = busy
             self.tec_sine_widget.meter_start_button.setEnabled(not busy)
-        else:
+        if acquisition.scope:
             self._on_pid_hardware_busy_changed(busy)
 
     def _on_pid_hardware_busy_changed(self, busy: bool):
@@ -1222,7 +1223,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _acquire_scope_data(self):
         acquisition = self.tec207l_widget.acquisition
-        if acquisition.active and not acquisition.meter:
+        if acquisition.active and acquisition.scope:
             self.statusBar().showMessage("Stop TEC207L scope logging first.")
             return
         if self._tec_shutdown_worker is not None:

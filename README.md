@@ -108,7 +108,7 @@ mouse-wheel protection. Each channel supports:
 - **Step response test**: configurable target list, tolerance, continuous hold
   interval and per-step timeout, with a results table and automatic CSV export.
 
-**Sweep waveform** has its own **Oscilloscope / DMM** selector. Open
+**Sweep waveform** offers **Oscilloscope**, **DMM** and **DMM + Oscilloscope**. Open
 **Instrument settings** to choose a VISA resource and channel or configure a
 Keithley 2000 over RS-232. The dialog can copy settings from **Time** or
 **TEC sine**. Choose a COM port separate from the TEC207L.
@@ -120,6 +120,23 @@ The sidebar's **Data logging / export** folder receives a timestamped peak CSV,
 including the active DC offset and latest measured temperature when available.
 Scope recordings also save one HDF5 file per capture. DMM recordings save a
 second CSV with every reading at its original timestamp.
+
+For simultaneous recording choose **DMM + Oscilloscope** and configure both
+tabs under **Instrument settings**. The meter runs independently while the
+scope transfers waveforms. The upper plot shows the DMM waveform. The lower
+plot compares the slow DMM peak and the scope's 50 Hz peak against elapsed
+seconds. The scope peak is a sine fit after filtering at 45–55 Hz.
+
+The combined `*_dmm_scope_peaks_*.csv` includes one event per DMM reading,
+rolling DMM fit, selected TEC channel poll and scope capture. Filter **source**
+to **Oscilloscope** for one row per waveform with the preceding DMM reading,
+available AC peak, measured temperature, DC offset and HDF5 filename.
+**DMM_age_s** gives the time from the matched reading to the scope event.
+**unit** applies to DMM values and **scope_unit** to **50Hz_peak**.
+Rows are written as results arrive. Sort by **elapsed_s** for time order.
+The host timestamps the stopped scope record before transfer and timestamps
+meter readings on receipt. This is software alignment without a common
+hardware trigger. Use **Wait for a fresh trigger** to require a new scope record.
 
 The serial DMM polls at most 10 times/s. Use **DC voltage** for a voltage
 waveform, allow more than a full modulation period per DC step and use the

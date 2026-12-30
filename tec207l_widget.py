@@ -176,11 +176,18 @@ class SweepWaveformWidget(QtWidgets.QWidget):
         if not self.isVisible():
             return
         status = [str(data.source_name or "Time waveform")]
+        combined = self.acquisition and self.acquisition.combined
         traces = {}
         if self.checks["raw"].isChecked():
             traces["Unfiltered"] = (data.time, data.amplitude)
         labels = {"ac": f"AC band-pass ({self._frequency_hz:g} Hz)", "line": "50 Hz band-pass"}
         for name, label in labels.items():
+            if combined and name == "line":
+                if not self.acquisition.scope_samples:
+                    status.append("Waiting for the first scope capture.")
+                elif self.acquisition.line_error:
+                    status.append(f"Scope 50 Hz — {self.acquisition.line_error}")
+                continue
             if self.checks[name].isChecked():
                 if name in self._traces:
                     traces[label] = self._traces[name]
@@ -191,21 +198,33 @@ class SweepWaveformWidget(QtWidgets.QWidget):
         self._status.setText("\n".join(status))
         unit = data.metadata.get("amplitude_unit")
         def display(name):
+            if combined and name == "line" and self.acquisition.scope_samples:
+                latest = self.acquisition.scope_samples[-1]
+                return f"{latest.value:.6g} {latest.unit}" if latest.value is not None else "—"
             return f"{self._peaks[name]:.6g} {unit or ''}".strip() if name in self._peaks else "—"
         meter = data.metadata.get("source") == "Keithley 2000"
         origin = "DMM" if meter else (f"Scope #{self._capture_number}" if self._capture_number else "Time preview")
+        line_label = "Scope peak" if combined else "Peak"
         self.readout.setText(f"{origin}    Peak at {self._frequency_hz:g} Hz: {display('ac')}    "
-                             f"Peak at 50 Hz: {display('line')}")
+                             f"{line_label} at 50 Hz: {display('line')}")
         history = {}
         if self._history:
             x, ac, line = np.asarray(self._history).T
             for name, y in (("ac", ac), ("line", line)):
                 if self.checks[name].isChecked() and np.isfinite(y).any():
                     history[labels[name]] = (x, y)
+        axes = None
+        if combined and self.checks["line"].isChecked() and self.acquisition.scope_samples:
+            samples = self.acquisition.scope_samples
+            x = np.array([s.at - self.acquisition.started for s in samples])
+            y = np.array([s.value for s in samples], dtype=float)
+            if np.isfinite(y).any():
+                history["Scope 50 Hz"] = (x, y)
+                axes = {name: f"Peak ({samples[-1].unit if name == 'Scope 50 Hz' else unit})" for name in history}
         self.trend.setVisible(bool(history))
         if history:
             self.trend.set_axis_labels(bottom="Elapsed (s)" if meter else "Scope capture", left=f"Peak ({unit})" if unit else "Peak")
-            self.trend.set_traces(history)
+            self.trend.set_traces(history, axis_labels=axes)
             for curve in [self.trend._curve, *self.trend._additional_curves]:
                 curve.setSymbol("o")
                 curve.setSymbolSize(5)
@@ -909,6 +928,7 @@ class Tec207LWidget(QtWidgets.QWidget):
                 self._results.setItem(index, col, QtWidgets.QTableWidgetItem("—" if value is None else str(value)))
 
     def _job_finished(self, ch):
+        self.acquisition.remember_program(self._jobs[ch])
         if self.acquisition.auto_channel == ch:
             self.acquisition.stop()
         job = self._jobs.pop(ch)
@@ -938,6 +958,7 @@ class Tec207LWidget(QtWidgets.QWidget):
         if self._started_at is None:
             self._started_at = sample["monotonic"]
         self._history[ch].append(sample)
+        self.acquisition.log_temperature(ch, sample)
         if "limit" in sample:
             self._show_limit(ch, sample["limit"])
         self._readouts[ch].setText(f"Temperature: {sample['actual']:.5f} °C\nTarget: {sample['target']:.5f} °C   "
